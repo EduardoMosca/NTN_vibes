@@ -1,0 +1,6 @@
+[submodule "ocudu"]
+	path = ocudu
+	url = https://gitlab.com/ocudu/ocudu.git
+[submodule "openairinterface5g"]
+	path = openairinterface5g
+	url = https://gitlab.eurecom.fr/oai/openairinterface5g.git

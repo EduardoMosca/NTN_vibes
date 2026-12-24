@@ -1,0 +1,110 @@
+# Imagem Ubuntu 24.04 para build e execução do OCUDU gNB + OAI 5G NR UE (oai_zmqdevif)
+# Suporta execução rootful via Podman com --network host, /dev/net/tun, /dev/dri e /tmp/ntn5g.
+FROM docker.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=UTC \
+    LANG=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    wget \
+    gnupg \
+    git \
+    sudo \
+    pkg-config \
+    build-essential \
+    cmake \
+    ninja-build \
+    ccache \
+    autoconf \
+    automake \
+    libtool \
+    bison \
+    flex \
+    python3 \
+    python3-pip \
+    python3-yaml \
+    python3-numpy \
+    # OCUDU dependencies (CPU/SIMD + ZeroMQ, sem CUDA)
+    libfftw3-dev \
+    libmbedtls-dev \
+    libsctp-dev \
+    libyaml-cpp-dev \
+    libgtest-dev \
+    libzmq3-dev \
+    libczmq-dev \
+    libboost-program-options-dev \
+    libboost-dev \
+    libelf-dev \
+    libdwarf-dev \
+    libdw-dev \
+    libeigen3-dev \
+    libcap2-bin \
+    # OAI 5G NR UE dependencies (nr-uesoftmodem + oai_zmqdevif)
+    libconfig-dev \
+    libssl-dev \
+    libyaml-dev \
+    liblapack-dev \
+    liblapacke-dev \
+    libblas-dev \
+    libopenblas-dev \
+    libsimde-dev \
+    libxxhash-dev \
+    libreadline-dev \
+    libncurses5-dev \
+    zlib1g-dev \
+    libxml2-dev \
+    libxslt1-dev \
+    # OpenCL 3.0 / Intel Arc (/dev/dri) pronto para Marcos 2/3
+    opencl-headers \
+    ocl-icd-opencl-dev \
+    ocl-icd-libopencl1 \
+    intel-opencl-icd \
+    clinfo \
+    # Ferramentas de rede e validação (Marco 1: ping, iperf3, TUN/netns)
+    iproute2 \
+    iputils-ping \
+    iperf3 \
+    net-tools \
+    ethtool \
+    tcpdump \
+    iptables \
+    nftables \
+    lksctp-tools \
+    gdb \
+    && rm -rf /var/lib/apt/lists/*
+
+# Garantir diretório padrão de sockets ZMQ IPC
+RUN mkdir -p /tmp/ntn5g && chmod 0777 /tmp/ntn5g
+
+# Pré-requisitos específicos do OAI (patch/xxd/openssl, asn1c em /opt/asn1c e simde)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    patch openssl xxd \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone https://github.com/mouse07410/asn1c /tmp/asn1c \
+    && cd /tmp/asn1c \
+    && git checkout 940dd5fa9f3917913fd487b13dfddfacd0ded06e \
+    && autoreconf -iv \
+    && CFLAGS="-O2 -fno-strict-aliasing" ./configure --prefix /opt/asn1c \
+    && make -j 4 \
+    && make install \
+    && cd /tmp \
+    && rm -rf /tmp/asn1c
+
+RUN git clone https://github.com/simd-everywhere/simde-no-tests.git /tmp/simde \
+    && cd /tmp/simde \
+    && git checkout -f 1c68d9ad60bf63f3fb527c4ee3b2319d828ffcc6 \
+    && rm -rf /tmp/simde/.git \
+    && mkdir -p /usr/include/simde \
+    && cp -r /tmp/simde/. /usr/include/simde/ \
+    && cd /tmp \
+    && rm -rf /tmp/simde \
+    && ldconfig
+
+ENV PATH="/opt/asn1c/bin:${PATH}"
+
+WORKDIR /workspace
+CMD ["/bin/bash"]

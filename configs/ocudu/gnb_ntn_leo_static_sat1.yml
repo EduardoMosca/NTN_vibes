@@ -1,0 +1,123 @@
+# Configuração do OCUDU gNB — Marco 2 (NTN LEO Estático, 3GPP Rel-17, ZMQ ipc://)
+# Acoplado ao channel_engine_cpp nativo no host Arch Linux via /tmp/ntn5g/*.ipc
+# Geometria WGS-84 (UE Ribeirão Preto -21.1775, -47.8103, 546 m <-> Satélite LEO 600 km):
+#   - Slant range: 757.036 km | Elevação: 50.32° | One-way delay: 2.525200 ms (19.394 amostras @ 7.68 Msps)
+#   - Payload regenerativo: ta_common = 0, vel = 0 (snapshot estático, Doppler = 0 Hz)
+
+cu_cp:
+  amf:
+    addrs: 10.53.1.2
+    port: 38412
+    bind_addrs: 10.53.1.1
+    supported_tracking_areas:
+      - tac: 7
+        plmn_list:
+          - plmn: "00101"
+            tai_slice_support_list:
+              - sst: 1
+  inactivity_timer: 7200
+  rrc:
+    rrc_procedure_guard_time_ms: 12800
+
+ru_sdr:
+  device_driver: zmq
+  device_args: tx_port=ipc:///tmp/ntn5g/sat1_dl_in.ipc,rx_port=ipc:///tmp/ntn5g/sat1_ul_out.ipc,base_srate=7.68e6
+  clock: default
+  sync: default
+  srate: 7.68
+  tx_gain: -12
+  rx_gain: 0
+
+ntn:
+  satellites:
+    - satellite_idx: 0
+      # scripts/validate_m2.sh sobrescreve epoch_timestamp com UTC atual + 15 s
+      # em /tmp/ntn5g/gnb_m2_runtime.yml para evitar queda livre do propagador RK4
+      # (que causa overflow em positionX-r17 se epoch_timestamp estiver no passado).
+      epoch_timestamp: "2026-12-24T07:00:00.000"
+      propagator_type: rk4
+      ephemeris_info_ecef:
+        pos_x: 4402751
+        pos_y: -4559182
+        pos_z: -2910651
+        vel_x: 0
+        vel_y: 0
+        vel_z: 0
+      ta_info:
+        ta_common: 0
+        ta_common_drift: 0
+        ta_common_drift_variant: 0
+
+cell_cfg:
+  dl_arfcn: 437000
+  band: 256
+  channel_bandwidth_MHz: 5
+  common_scs: 15
+  plmn: "00101"
+  tac: 7
+  nof_antennas_dl: 1
+  nof_antennas_ul: 1
+  ntn:
+    satellite_idx: 0
+    cell_specific_koffset: 16
+    ntn_ul_sync_validity_dur: 900
+    use_state_vector: true
+  sib:
+    si_window_length: 5
+    si_sched_info:
+      - si_period: 16
+        sib_mapping: 2
+      - si_period: 16
+        sib_mapping: 19
+        si_window_position: 2
+    sib2:
+  ssb:
+    ssb_period: 10
+  prach:
+    # prach_config_index 27 (Format 0, 1 slot) evita colisão com PUSCH Msg3 no OAI UE
+    prach_config_index: 27
+    max_msg3_harq_retx: 0
+    zero_correlation_zone: 0
+  pdcch:
+    common:
+      ss1_n_candidates: [0, 0, 3, 0, 0]
+    dedicated:
+      ss2_n_candidates: [0, 0, 3, 0, 0]
+  pdsch:
+    mcs_table: qam256
+    nof_harqs: 32
+    max_nof_harq_retxs: 4
+    harq_feedback_disabled: false
+  pusch:
+    mcs_table: qam256
+    nof_harqs: 32
+    max_nof_harq_retxs: 4
+    harq_mode_b: false
+  pucch:
+    sr_period_ms: 80
+    resource_set_size: 7
+    nof_cell_res_set_configs: 1
+    f1_nof_cyclic_shifts: 1
+    f1_enable_occ: true
+    nof_cell_sr_res: 7
+    nof_cell_csi_res: 7
+  csi:
+    csi_rs_period: 80
+
+log:
+  filename: /tmp/ntn5g/gnb_marco2.log
+  all_level: info
+  ntn_level: debug
+
+metrics:
+  autostart_stdout_metrics: true
+  enable_json: false
+
+pcap:
+  mac_enable: false
+  ngap_enable: false
+
+remote_control:
+  enabled: true
+  bind_addr: 127.0.0.1
+  port: 8001

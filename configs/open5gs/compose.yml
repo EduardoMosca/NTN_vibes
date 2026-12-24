@@ -1,0 +1,49 @@
+# Compose do Core 5G Open5GS reutilizando ocudu/docker/open5gs (somente leitura) sem modificar ocudu/
+# Uso (Podman rootful):
+#   sudo podman compose -f configs/open5gs/compose.yml up -d --build 5gc
+
+services:
+  5gc:
+    container_name: open5gs_5gc
+    image: localhost/ntn5g-open5gs:latest
+    build:
+      context: ../../ocudu/docker/open5gs
+      target: open5gs
+      args:
+        OS_VERSION: "22.04"
+        OPEN5GS_VERSION: "v2.8.0"
+    env_file:
+      - ../../ocudu/docker/open5gs/open5gs.env
+    environment:
+      - SUBSCRIBER_DB=subscriber_db.csv
+      - OPEN5GS_IP=10.53.1.2
+      - UPF_ADVERTISE_IP=10.53.1.2
+      - UE_IP_BASE=10.45.0
+      - MCC=001
+      - MNC=01
+    privileged: true
+    ports:
+      - "9999:9999/tcp"
+    command: 5gc -c open5gs-5gc.yml
+    volumes:
+      - ./subscriber_db.csv:/open5gs/subscriber_db.csv:ro
+      - open5gs-db:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.20 7777"]
+      interval: 3s
+      timeout: 1s
+      retries: 60
+    networks:
+      ran:
+        ipv4_address: 10.53.1.2
+
+volumes:
+  open5gs-db:
+
+networks:
+  ran:
+    ipam:
+      driver: default
+      config:
+        - subnet: 10.53.1.0/24
+          gateway: 10.53.1.1

@@ -1,0 +1,82 @@
+# Configuração do OCUDU gNB — Marco 1 (Base Terrestre via ZMQ ipc://)
+# Alinhada a AGENTS.md e ARCHITECTURE.md:
+#   - Banda n256 (DL 2185.0 MHz / dl_arfcn 437000, UL 1995.0 MHz), 5 MHz, SCS 15 kHz
+#   - srate: 7.68 Msps (exigido pelo OAI UE nr_prach.c:220 para 5 MHz / 25 PRBs com PRACH Format 1; 5.76 Msps não existe no switch de PRACH do OAI)
+#   - tx_gain: -12 (obrigatório contra saturação de FFT no OAI UE)
+#   - ZMQ ipc:// em /tmp/ntn5g/ sem blocks.throttle
+
+cu_cp:
+  amf:
+    addrs: 10.53.1.2
+    port: 38412
+    bind_addrs: 10.53.1.1
+    supported_tracking_areas:
+      - tac: 7
+        plmn_list:
+          - plmn: "00101"
+            tai_slice_support_list:
+              - sst: 1
+  inactivity_timer: 7200
+
+ru_sdr:
+  device_driver: zmq
+  device_args: tx_port=ipc:///tmp/ntn5g/sat1_dl_in.ipc,rx_port=ipc:///tmp/ntn5g/ue1_ul_in.ipc,base_srate=7.68e6
+  clock: default
+  sync: default
+  srate: 7.68
+  tx_gain: -12
+  rx_gain: 0
+
+cell_cfg:
+  dl_arfcn: 437000
+  band: 256
+  channel_bandwidth_MHz: 5
+  common_scs: 15
+  plmn: "00101"
+  tac: 7
+  nof_antennas_dl: 1
+  nof_antennas_ul: 1
+  ssb:
+    ssb_period: 10
+  prach:
+    # prach_config_index 27 (Format 0, 1 slot) evita a colisão de 3 slots do Format 1 (index 31)
+    # no OAI UE (phy_procedures_nr_ue.c:386), onde prach_var->active suprime o PUSCH Msg3.
+    # Validado em smoke test com OAI UE 2026.w51: Msg3 SINR=41.8 dB, RRCSetupComplete SINR=43.4 dB.
+    prach_config_index: 27
+    zero_correlation_zone: 0
+  pdcch:
+    common:
+      ss1_n_candidates: [0, 0, 3, 0, 0]
+    dedicated:
+      ss2_n_candidates: [0, 0, 3, 0, 0]
+  pdsch:
+    mcs_table: qam256
+  pusch:
+    mcs_table: qam256
+  pucch:
+    sr_period_ms: 80
+    resource_set_size: 7
+    nof_cell_res_set_configs: 1
+    f1_nof_cyclic_shifts: 1
+    f1_enable_occ: true
+    nof_cell_sr_res: 7
+    nof_cell_csi_res: 7
+  csi:
+    csi_rs_period: 80
+
+log:
+  filename: /tmp/ntn5g/gnb_marco1.log
+  all_level: info
+
+metrics:
+  autostart_stdout_metrics: true
+  enable_json: false
+
+pcap:
+  mac_enable: false
+  ngap_enable: false
+
+remote_control:
+  enabled: true
+  bind_addr: 127.0.0.1
+  port: 8001

@@ -1,0 +1,43 @@
+# Imagem Podman dedicada com ns-3.43 (CMake + Ninja, módulos mínimos para TapBridge + LEO ISL)
+FROM docker.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=UTC \
+    LANG=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    bzip2 \
+    xz-utils \
+    git \
+    build-essential \
+    cmake \
+    ninja-build \
+    pkg-config \
+    python3 \
+    iproute2 \
+    iputils-ping \
+    tcpdump \
+    ethtool \
+    && rm -rf /var/lib/apt/lists/*
+
+# Baixa e compila ns-3.43 apenas com módulos mínimos (build rápido em ~1-2 min)
+WORKDIR /opt
+RUN curl -fsSL https://www.nsnam.org/releases/ns-allinone-3.43.tar.bz2 | tar -xjf - \
+    && mv ns-allinone-3.43/ns-3.43 /opt/ns-3.43 \
+    && rm -rf /opt/ns-allinone-3.43
+
+COPY ns3_leo_isl_bridge.cc /opt/ns-3.43/scratch/ns3_leo_isl_bridge.cc
+
+WORKDIR /opt/ns-3.43
+RUN ./ns3 configure \
+      -d optimized \
+      --out=build \
+      --enable-modules=core,network,internet,point-to-point,csma,tap-bridge,fd-net-device \
+      --disable-examples \
+      --disable-tests \
+    && ./ns3 build -j 8 ns3_leo_isl_bridge tap-creator
+
+WORKDIR /opt/ns-3.43
+ENTRYPOINT ["/opt/ns-3.43/build/scratch/ns3.43-ns3_leo_isl_bridge-optimized"]

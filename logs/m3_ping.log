@@ -1,0 +1,50 @@
+PING 10.53.1.2 (10.53.1.2) de 10.45.1.2 oaitun_ue1: 56(84) bytes de dados.
+[1798098064.770846] 64 bytes de 10.53.1.2: icmp_seq=1 ttl=64 tempo=93.7 ms
+[1798098065.808424] 64 bytes de 10.53.1.2: icmp_seq=2 ttl=64 tempo=129 ms
+[1798098066.870242] 64 bytes de 10.53.1.2: icmp_seq=3 ttl=64 tempo=193 ms
+[1798098067.822889] 64 bytes de 10.53.1.2: icmp_seq=4 ttl=64 tempo=144 ms
+[1798098068.774932] 64 bytes de 10.53.1.2: icmp_seq=5 ttl=64 tempo=96.1 ms
+[1798098069.811729] 64 bytes de 10.53.1.2: icmp_seq=6 ttl=64 tempo=133 ms
+[1798098070.847560] 64 bytes de 10.53.1.2: icmp_seq=7 ttl=64 tempo=168 ms
+[1798098071.827734] 64 bytes de 10.53.1.2: icmp_seq=8 ttl=64 tempo=149 ms
+[1798098072.862809] 64 bytes de 10.53.1.2: icmp_seq=9 ttl=64 tempo=184 ms
+[1798098073.814862] 64 bytes de 10.53.1.2: icmp_seq=10 ttl=64 tempo=136 ms
+[1798098074.767362] 64 bytes de 10.53.1.2: icmp_seq=11 ttl=64 tempo=88.6 ms
+[1798098075.830175] 64 bytes de 10.53.1.2: icmp_seq=12 ttl=64 tempo=151 ms
+[1798098076.868820] 64 bytes de 10.53.1.2: icmp_seq=13 ttl=64 tempo=189 ms
+[1798098077.820413] 64 bytes de 10.53.1.2: icmp_seq=14 ttl=64 tempo=141 ms
+[1798098078.770965] 64 bytes de 10.53.1.2: icmp_seq=15 ttl=64 tempo=91.3 ms
+[1798098079.828371] 64 bytes de 10.53.1.2: icmp_seq=16 ttl=64 tempo=149 ms
+[1798098080.864283] 64 bytes de 10.53.1.2: icmp_seq=17 ttl=64 tempo=184 ms
+[1798098081.816139] 64 bytes de 10.53.1.2: icmp_seq=18 ttl=64 tempo=136 ms
+[1798098082.769324] 64 bytes de 10.53.1.2: icmp_seq=19 ttl=64 tempo=89.4 ms
+[1798098083.804512] 64 bytes de 10.53.1.2: icmp_seq=20 ttl=64 tempo=125 ms
+[1798098084.869150] 64 bytes de 10.53.1.2: icmp_seq=21 ttl=64 tempo=189 ms
+[1798098085.820264] 64 bytes de 10.53.1.2: icmp_seq=22 ttl=64 tempo=140 ms
+[1798098086.772359] 64 bytes de 10.53.1.2: icmp_seq=23 ttl=64 tempo=92.6 ms
+[1798098087.808413] 64 bytes de 10.53.1.2: icmp_seq=24 ttl=64 tempo=129 ms
+[1798098088.844920] 64 bytes de 10.53.1.2: icmp_seq=25 ttl=64 tempo=165 ms
+[1798098089.824851] 64 bytes de 10.53.1.2: icmp_seq=26 ttl=64 tempo=145 ms
+[1798098090.776818] 64 bytes de 10.53.1.2: icmp_seq=27 ttl=64 tempo=97.0 ms
+[1798098091.804863] 64 bytes de 10.53.1.2: icmp_seq=28 ttl=64 tempo=125 ms
+[1798098092.869514] 64 bytes de 10.53.1.2: icmp_seq=29 ttl=64 tempo=190 ms
+[1798098093.812005] 64 bytes de 10.53.1.2: icmp_seq=30 ttl=64 tempo=132 ms
+[1798098094.764079] 64 bytes de 10.53.1.2: icmp_seq=31 ttl=64 tempo=84.4 ms
+[1798098095.828468] 64 bytes de 10.53.1.2: icmp_seq=32 ttl=64 tempo=149 ms
+[1798098096.864226] 64 bytes de 10.53.1.2: icmp_seq=33 ttl=64 tempo=185 ms
+[1798098097.818529] 64 bytes de 10.53.1.2: icmp_seq=34 ttl=64 tempo=139 ms
+[1798098098.768239] 64 bytes de 10.53.1.2: icmp_seq=35 ttl=64 tempo=88.7 ms
+[1798098099.804221] 64 bytes de 10.53.1.2: icmp_seq=36 ttl=64 tempo=125 ms
+[1798098100.868844] 64 bytes de 10.53.1.2: icmp_seq=37 ttl=64 tempo=189 ms
+[1798098101.820756] 64 bytes de 10.53.1.2: icmp_seq=38 ttl=64 tempo=141 ms
+[1798098102.772929] 64 bytes de 10.53.1.2: icmp_seq=39 ttl=64 tempo=93.1 ms
+[1798098103.808219] 64 bytes de 10.53.1.2: icmp_seq=40 ttl=64 tempo=128 ms
+[1798098104.844449] 64 bytes de 10.53.1.2: icmp_seq=41 ttl=64 tempo=165 ms
+[1798098105.824789] 64 bytes de 10.53.1.2: icmp_seq=42 ttl=64 tempo=145 ms
+[1798098106.776841] 64 bytes de 10.53.1.2: icmp_seq=43 ttl=64 tempo=96.2 ms
+[1798098107.812110] 64 bytes de 10.53.1.2: icmp_seq=44 ttl=64 tempo=131 ms
+[1798098108.848595] 64 bytes de 10.53.1.2: icmp_seq=45 ttl=64 tempo=168 ms
+
+--- 10.53.1.2 estatísticas de ping ---
+45 pacotes transmitidos, 45 recebidos, 0% packet loss, time 44004ms
+rtt min/avg/max/mdev = 84.440/137.826/192.609/32.751 ms

@@ -1,0 +1,66 @@
+#pragma once
+
+#include "dynamic_leo_dsp.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#ifdef NTN_HAS_OPENCL
+#define CL_TARGET_OPENCL_VERSION 300
+#include <CL/cl.h>
+#endif
+
+namespace ntn {
+
+/// Motor DSP LEO acelerado via OpenCL 3.0 (Unified Memory CL_MEM_ALLOC_HOST_PTR na Intel Arc).
+/// Todos os buffers são pré-alocados no construtor (zero clCreateBuffer no loop real-time).
+class OpenCLLeoDsp final : public IChannelDsp {
+public:
+    OpenCLLeoDsp(double srate_hz,
+                 std::size_t max_delay_samples,
+                 std::size_t max_block_samples,
+                 const LeoChannelParams& initial_params,
+                 const std::string& kernel_path);
+    ~OpenCLLeoDsp() override;
+
+    OpenCLLeoDsp(const OpenCLLeoDsp&) = delete;
+    OpenCLLeoDsp& operator=(const OpenCLLeoDsp&) = delete;
+
+    void set_target_params(const LeoChannelParams& target, std::size_t ramp_samples = 76800);
+
+    void process(const Cf32* in, Cf32* out, std::size_t count) override;
+    std::size_t delay_samples() const override { return static_cast<std::size_t>(current_.delay_samples + 0.5); }
+    std::size_t sample_slip() const override { return 0; }
+    std::string device_name() const { return device_name_; }
+
+    static bool is_available();
+
+private:
+    double srate_hz_;
+    std::size_t ring_size_;
+    std::size_t max_block_;
+    std::size_t write_idx_ = 0;
+
+    LeoChannelParams current_;
+    LeoChannelParams target_;
+    double delay_step_ = 0.0;
+    double doppler_step_ = 0.0;
+    float gain_step_ = 0.0f;
+    std::size_t ramp_remaining_ = 0;
+
+    double phase_rad_ = 0.0;
+    std::uint32_t rng_seed_ = 0xA5A55A5Au;
+    std::string device_name_;
+
+#ifdef NTN_HAS_OPENCL
+    cl_context context_ = nullptr;
+    cl_command_queue queue_ = nullptr;
+    cl_program program_ = nullptr;
+    cl_kernel kernel_ = nullptr;
+    cl_mem ring_buf_ = nullptr;
+    cl_mem out_buf_ = nullptr;
+#endif
+};
+
+} // namespace ntn
