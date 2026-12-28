@@ -13,7 +13,7 @@ DynamicLeoDsp::DynamicLeoDsp(double srate_hz,
                              std::size_t max_delay_samples,
                              const LeoChannelParams& initial_params)
     : srate_hz_(srate_hz),
-      ring_size_(max_delay_samples + 16),
+      ring_size_(max_delay_samples + 32),
       ring_(ring_size_, Cf32{0.0f, 0.0f}),
       current_(initial_params),
       target_(initial_params) {
@@ -24,8 +24,11 @@ DynamicLeoDsp::DynamicLeoDsp(double srate_hz,
 
 void DynamicLeoDsp::set_target_params(const LeoChannelParams& target, std::size_t ramp_samples) {
     target_ = target;
-    target_.delay_samples = std::clamp(target_.delay_samples, 0.0, static_cast<double>(ring_size_ - 4));
+    target_.delay_samples = std::clamp(target_.delay_samples, 0.0, static_cast<double>(ring_size_ - 16));
     current_.noise_std = target_.noise_std;
+    current_.tdl_enabled = target_.tdl_enabled;
+    current_.tdl_taps = target_.tdl_taps;
+    current_.tdl_delays = target_.tdl_delays;
     if (ramp_samples == 0) {
         current_ = target_;
         delay_step_ = 0.0;
@@ -39,6 +42,15 @@ void DynamicLeoDsp::set_target_params(const LeoChannelParams& target, std::size_
     doppler_step_ = (target_.doppler_hz - current_.doppler_hz) * inv;
     gain_step_ = (target_.gain_linear - current_.gain_linear) * static_cast<float>(inv);
     ramp_remaining_ = ramp_samples;
+}
+
+void DynamicLeoDsp::update_fast_params(float noise_std, bool tdl_enabled, const std::array<Cf32, 4>& tdl_taps) {
+    current_.noise_std = noise_std;
+    target_.noise_std = noise_std;
+    current_.tdl_enabled = tdl_enabled;
+    target_.tdl_enabled = tdl_enabled;
+    current_.tdl_taps = tdl_taps;
+    target_.tdl_taps = tdl_taps;
 }
 
 float DynamicLeoDsp::next_gaussian() {
@@ -72,7 +84,7 @@ void DynamicLeoDsp::process(const Cf32* in, Cf32* out, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) {
         ring_[write_idx_] = src[i];
 
-        const double delay = std::clamp(current_.delay_samples, 0.0, static_cast<double>(ring_size_ - 4));
+        const double delay = std::clamp(current_.delay_samples, 0.0, static_cast<double>(ring_size_ - 16));
         const double d_floor = std::floor(delay);
         const float mu = static_cast<float>(delay - d_floor);
         const std::ptrdiff_t d_int = static_cast<std::ptrdiff_t>(d_floor);
@@ -97,6 +109,16 @@ void DynamicLeoDsp::process(const Cf32* in, Cf32* out, std::size_t count) {
         const Cf32 c2 = 0.5f * xm1 - x0 + 0.5f * x1;
         const Cf32 c3 = (-1.0f / 6.0f) * xm1 + 0.5f * x0 - 0.5f * x1 + (1.0f / 6.0f) * x2;
         Cf32 sample = ((c3 * mu + c2) * mu + c1) * mu + c0;
+
+        if (current_.tdl_enabled) {
+            Cf32 acc = sample * current_.tdl_taps[0];
+            for (std::size_t k = 1; k < 4; ++k) {
+                const std::ptrdiff_t rk = r0 - current_.tdl_delays[k];
+                const Cf32 tk = (1.0f - mu) * ring_[wrap(rk)] + mu * ring_[wrap(rk - 1)];
+                acc += tk * current_.tdl_taps[k];
+            }
+            sample = acc;
+        }
 
         // Rotator de fase Doppler contínuo em double.
         const Cf32 rot{static_cast<float>(std::cos(phase_rad_)),

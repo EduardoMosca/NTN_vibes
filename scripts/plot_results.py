@@ -411,11 +411,229 @@ def plot_fig4_bench(bench_csv: Path, out_dir: Path) -> None:
     save_fig(fig, out_dir, "fig4_cpu_vs_opencl")
 
 
+def parse_ping_series(path: Path) -> list[tuple[float, int, float]]:
+    pts: list[tuple[float, int, float]] = []
+    if not path.exists():
+        return pts
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        m = re.search(r"\[([0-9.]+)\].*icmp_seq=([0-9]+).*(?:time|tempo)=([0-9.]+)\s*ms", line)
+        if m:
+            pts.append((float(m.group(1)), int(m.group(2)), float(m.group(3))))
+    return pts
+
+
+def plot_fig5_m5(log_dir: Path, out_dir: Path) -> None:
+    import json
+    from matplotlib.gridspec import GridSpec
+
+    rows = read_csv_rows(log_dir / "m5_handover_telemetry.csv")
+    pings = parse_ping_series(log_dir / "m5_ping.log")
+    if not rows or not pings:
+        return
+
+    # Timestamp exato do trigger_handover via WebSocket (ho_events.json do último run)
+    ho_events_path = Path("/tmp/ntn5g/ho_events.json")
+    if ho_events_path.exists():
+        ev = json.loads(ho_events_path.read_text(encoding="utf-8"))
+        t0 = float(ev["t_trigger"])
+        t_ramp = float(ev["t_ramp_start"])
+    else:
+        idx_sw = next((i for i, r in enumerate(rows) if r["w2"] > 0.16), 0)
+        t_ramp = rows[idx_sw]["timestamp"]
+        t0 = t_ramp - 0.099
+
+    # Série de pings relativa a t_trigger = 0 s
+    tp = np.array([p[0] - t0 for p in pings])
+    rtt_p = np.array([p[2] for p in pings])
+    total_pings = 500
+    n_rx = len(pings)
+
+    # Maior gap (HIT real no plano de usuário)
+    gaps = [(pings[i][0] - pings[i - 1][0]) * 1000.0 for i in range(1, len(pings))]
+    hit_idx = int(np.argmax(gaps))
+    hit_ms = gaps[hit_idx]
+    hit_start = pings[hit_idx][0] - t0
+    hit_end = pings[hit_idx + 1][0] - t0
+    miss_start = pings[hit_idx][1] + 1
+    miss_end = pings[hit_idx + 1][1] - 1
+
+    # Quebra visual na linha de RTT exatamente durante a janela HIT
+    tp_plot = np.insert(tp, hit_idx + 1, np.nan)
+    rtt_plot = np.insert(rtt_p, hit_idx + 1, np.nan)
+
+    # Série do CSV (elevação, SNR_DL, CQI, DL_MCS, PUSCH_SINR)
+    tc = np.array([r["timestamp"] - t0 for r in rows])
+    e1 = np.array([r["sat1_elev_deg"] for r in rows])
+    e2 = np.array([r["sat2_elev_deg"] for r in rows])
+    snr_dl = np.array([r.get("snr_dl_db", float("nan")) for r in rows])
+    cqi = np.array([r.get("cqi", float("nan")) for r in rows])
+    dl_mcs = np.array([r.get("dl_mcs", float("nan")) for r in rows])
+    pusch_sinr = np.array([r.get("pusch_sinr", float("nan")) for r in rows])
+
+    # Timestamps reais relativos a t_trigger (12:43:09.372151 UTC) em /tmp/ntn5g/gnb_m5_sat{1,2}.log
+    t_prach_s = 0.2790       # 12:43:09.651201 UTC (gNB2 PRACH idx=15, ta=5.47 us, metric=9.5)
+    t_rel_s = 0.3609         # 12:43:09.733042 UTC (gNB1 Rx XnAP UEContextRelease; +322.8 ms de HO Req)
+    t_ramp_rel = t_ramp - t0 # +98.9 ms (início da rampa cosseno w1->w2 de 0.25 s)
+    ramp_dur_s = 0.25
+
+    fig = plt.figure(figsize=(9.2, 8.1))
+    gs = GridSpec(3, 2, height_ratios=[1.25, 1.05, 1.12], width_ratios=[1.48, 1.08], hspace=0.44, wspace=0.62)
+
+    ax_rtt = fig.add_subplot(gs[0, :])
+    ax_orb = fig.add_subplot(gs[1, :], sharex=ax_rtt)
+    ax_la = fig.add_subplot(gs[2, 0], sharex=ax_rtt)
+    ax_hit = fig.add_subplot(gs[2, 1])
+
+    # --- Painel (a): RTT ICMP 10 Hz (498/500) + HIT 802.1 ms + eventos limpos ---
+    ax_rtt.axvspan(hit_start, hit_end, color=C_ORANGE, alpha=0.18, zorder=1,
+                   label=f"HIT = {hit_ms:.1f} ms (seq {miss_start}–{miss_end} ausentes)")
+    ax_rtt.plot(tp_plot, rtt_plot, color=C_BLUE, lw=0.95, alpha=0.82, marker="o", ms=2.0, zorder=3,
+                label=f"RTT ICMP 10 Hz ({n_rx}/{total_pings}, 0 re-estab.)")
+
+    ax_rtt.axvline(0.0, color=C_DARK, lw=1.15, ls="-", zorder=2)
+    ax_rtt.axvline(t_prach_s, color=C_GREEN, lw=1.15, ls="--", zorder=2)
+    ax_rtt.axvline(t_rel_s, color=C_PURPLE, lw=1.15, ls="-.", zorder=2)
+
+    y_max_rtt = max(760.0, float(np.nanmax(rtt_p)) * 1.28)
+    ax_rtt.set_ylim(0, y_max_rtt)
+    ax_rtt.annotate("Trigger XnAP\n(0 ms)", xy=(0.0, 665), xytext=(-4.4, 650),
+                    fontsize=7.5, color=C_DARK, fontweight="bold", ha="center", va="center",
+                    arrowprops=dict(arrowstyle="->", color=C_DARK, lw=0.85))
+    ax_rtt.annotate("PRACH PCI=2\n(+279 ms)", xy=(t_prach_s, 610), xytext=(6.6, 660),
+                    fontsize=7.5, color=C_GREEN, fontweight="bold", ha="center", va="center",
+                    arrowprops=dict(arrowstyle="->", color=C_GREEN, lw=0.85))
+    ax_rtt.annotate("PathSwitchAck /\nUECtxtRel (Δ=322.8 ms)", xy=(t_rel_s, 470), xytext=(12.2, 520),
+                    fontsize=7.4, color=C_PURPLE, fontweight="bold", ha="center", va="center",
+                    arrowprops=dict(arrowstyle="->", color=C_PURPLE, lw=0.85))
+    ax_rtt.text((hit_start + hit_end) / 2.0, 22.0, f"{hit_ms:.1f} ms", ha="center", va="bottom",
+                fontsize=6.9, color="#9A3412", fontweight="bold",
+                bbox=dict(boxstyle="round,pad=0.14", facecolor="white", alpha=0.92, edgecolor=C_ORANGE, lw=0.55))
+
+    ax_rtt.set_ylabel("RTT ICMP (ms)")
+    ax_rtt.set_title("Marco 5 — Handover XnAP sobre ISL com Canal 3GPP NTN-TDL-D Rural (OpenCL 3.0)")
+    ax_rtt.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#E5E7EB", fontsize=7.6)
+    ax_rtt.set_xlim(tp[0] - 0.6, tp[-1] + 0.6)
+
+    # --- Painel (b): Trajetória orbital (SAT1/SAT2), SNR_DL ativo e transição w1->w2 (0.25 s) ---
+    ax_orb.axvspan(t_ramp_rel, t_ramp_rel + ramp_dur_s, color=C_AMBER, alpha=0.28, zorder=1,
+                   label="Rampa w1→w2 (0.25 s)")
+    ax_orb.axvline(0.0, color=C_DARK, lw=1.0, ls="-", alpha=0.75, zorder=2)
+
+    l1 = ax_orb.plot(tc, e1, color=C_BLUE, lw=1.9, label="Elev. SAT1 (°)")
+    l2 = ax_orb.plot(tc, e2, color=C_ORANGE, lw=1.9, label="Elev. SAT2 (°)")
+    ax_orb.set_ylabel("Elevação (°)", color=C_DARK)
+    ax_orb.set_ylim(33.5, 69.5)
+
+    ax_snr = ax_orb.twinx()
+    ax_snr.spines["top"].set_visible(False)
+    l3 = ax_snr.plot(tc, snr_dl, color=C_GREEN, lw=1.9, ls="-.", label="SNR DL ativo (dB)")
+    ax_snr.set_ylabel("SNR DL (dB)", color=C_GREEN)
+    ax_snr.tick_params(axis="y", labelcolor=C_GREEN)
+    ax_snr.set_ylim(9.4, 13.55)
+    ax_snr.grid(False)
+
+    # Inset no canto superior direito (área totalmente livre!) detalhando a rampa cosseno w1 -> w2
+    ax_in = ax_orb.inset_axes([0.74, 0.56, 0.22, 0.36])
+    tr_grid = np.linspace(-0.08, 0.48, 200)
+    u = np.clip((tr_grid - t_ramp_rel) / ramp_dur_s, 0.0, 1.0)
+    alpha = 0.5 * (1.0 - np.cos(np.pi * u))
+    w1_in = 0.85 * (1.0 - alpha) + 0.15 * alpha
+    w2_in = 0.15 * (1.0 - alpha) + 0.85 * alpha
+    ax_in.plot(tr_grid * 1000.0, w1_in, color=C_BLUE, lw=1.6, label="w1")
+    ax_in.plot(tr_grid * 1000.0, w2_in, color=C_ORANGE, lw=1.6, label="w2")
+    ax_in.axvline(0.0, color=C_DARK, lw=0.75, ls=":")
+    ax_in.set_xlim(-80, 480)
+    ax_in.set_ylim(0.02, 0.98)
+    ax_in.set_yticks([0.15, 0.85])
+    ax_in.set_xticks([0, 100, 350])
+    ax_in.tick_params(labelsize=6.3, pad=1.5)
+    ax_in.set_title("Pesos w1→w2 (ms)", fontsize=6.8, fontweight="bold", pad=2.5)
+    ax_in.set_facecolor("#FFFFFF")
+    ax_in.grid(True, alpha=0.3, lw=0.4)
+    ax_in.spines["top"].set_visible(True)
+    ax_in.spines["right"].set_visible(True)
+    for sp in ax_in.spines.values():
+        sp.set_linewidth(0.6)
+        sp.set_color(C_GRAY)
+    ax_in.text(28, 0.70, "w1", fontsize=6.1, color=C_BLUE, fontweight="bold")
+    ax_in.text(28, 0.25, "w2", fontsize=6.1, color=C_ORANGE, fontweight="bold")
+
+    # Anotação discreta do salto SNR no handover (SAT1 12.04 -> SAT2 12.85 -> 10.07 dB)
+    ax_snr.annotate("SAT2: 12.85→10.07 dB", xy=(0.76, 12.85), xytext=(11.0, 13.08),
+                    fontsize=7.1, color=C_GREEN, fontweight="bold", ha="left", va="center",
+                    arrowprops=dict(arrowstyle="->", color=C_GREEN, lw=0.8))
+
+    h_ramp, l_ramp = ax_orb.get_legend_handles_labels()
+    lines_b = l1 + l2 + l3 + [h_ramp[0]]
+    labels_b = [ln.get_label() for ln in (l1 + l2 + l3)] + [l_ramp[0]]
+    ax_orb.legend(lines_b, labels_b, loc="lower center", bbox_to_anchor=(0.5, 1.02),
+                  ncol=4, frameon=False, fontsize=7.6)
+
+    # --- Painel (c, esq): Adaptação de enlace real (CQI 7-8, DL_MCS 3-5, PUSCH_SINR) ---
+    la_l1 = ax_la.step(tc, cqi, where="post", color=C_BLUE, lw=1.9, label="CQI reportado (7–8)")
+    la_l2 = ax_la.step(tc, dl_mcs, where="post", color=C_ORANGE, lw=1.8, label="DL MCS (3–5)")
+    la_l3 = ax_la.axhline(15.0, color=C_GRAY, lw=1.0, ls=":", label="Legado limpo (CQI=15)")
+    ax_la.axvline(0.0, color=C_DARK, lw=0.95, ls="-", alpha=0.7)
+    ax_la.set_ylabel("CQI / DL MCS")
+    ax_la.set_xlabel("Tempo relativo ao trigger_handover (s)")
+    ax_la.set_ylim(1.5, 16.6)
+    ax_la.set_yticks([3, 5, 7, 8, 12, 15])
+
+    ax_ps = ax_la.twinx()
+    ax_ps.spines["top"].set_visible(False)
+    la_l4 = ax_ps.plot(tc, pusch_sinr, color=C_GREEN, lw=1.15, alpha=0.72, label="PUSCH SINR (dB)")
+    ax_ps.set_ylabel("PUSCH SINR (dB)", color=C_GREEN)
+    ax_ps.tick_params(axis="y", labelcolor=C_GREEN)
+    ax_ps.set_ylim(-16.0, 17.5)
+    ax_ps.grid(False)
+
+    lines_c = la_l1 + la_l2 + la_l4 + [la_l3]
+    ax_la.legend(lines_c, [ln.get_label() for ln in lines_c], loc="upper center",
+                 bbox_to_anchor=(0.5, -0.26), ncol=2, frameon=False, fontsize=7.4)
+    ax_la.set_title("Adaptação de Enlace (NTN-TDL-D Rural)", fontsize=9.4, fontweight="bold")
+
+    # --- Painel (c, dir): Evolução comparativa do HIT no Marco 5 ---
+    hit_labels = [
+        "M5-v1\nBaseline",
+        "M5-v2\nPós-fix",
+        "M5-v3\nNTN-TDL-D",
+    ]
+    hit_sub = ["378/400, 1 re-est.", "399/400, 0 re-est.", "498/500, 0 re-est."]
+    hit_vals = [2590.9, 747.2, hit_ms]
+    hit_cols = [C_ORANGE, C_CYAN, C_GREEN]
+    y_pos = np.array([2, 1, 0])
+    ax_hit.barh(y_pos, hit_vals, color=hit_cols, edgecolor=C_DARK, lw=0.65, height=0.56, zorder=3)
+    ax_hit.set_yticks(y_pos)
+    ax_hit.set_yticklabels(hit_labels, fontsize=7.8, fontweight="bold")
+    ax_hit.set_xlim(0, 3580)
+    ax_hit.set_xlabel("Handover Interruption Time (ms)")
+    ax_hit.set_title("Evolução do HIT (Marco 5)", fontsize=9.4, fontweight="bold")
+    for y, val, sub in zip(y_pos, hit_vals, hit_sub):
+        ax_hit.text(val + 55.0, y + 0.08, f"{val:.1f} ms", va="center", ha="left",
+                    fontsize=7.6, fontweight="bold", color=C_DARK)
+        ax_hit.text(val + 55.0, y - 0.16, sub, va="center", ha="left",
+                    fontsize=6.4, color=C_GRAY)
+
+    # Callout limpo na área direita livre sem cobrir nenhum valor!
+    red_pct = (1.0 - hit_ms / 2590.9) * 100.0
+    ax_hit.annotate(f"−{red_pct:.1f}% vs. v1\n(sem re-estab.)",
+                    xy=(hit_ms + 1010, 0.08), xytext=(2780, 0.85),
+                    fontsize=7.1, color=C_GREEN, fontweight="bold", ha="center", va="center",
+                    bbox=dict(boxstyle="round,pad=0.22", facecolor="#ECFDF5", edgecolor=C_GREEN, lw=0.65),
+                    arrowprops=dict(arrowstyle="->", color=C_GREEN, lw=0.85, connectionstyle="arc3,rad=-0.12"))
+
+    plt.setp(ax_rtt.get_xticklabels(), visible=False)
+    plt.setp(ax_orb.get_xticklabels(), visible=False)
+
+    save_fig(fig, out_dir, "fig5_handover_m5")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Gera figuras IEEE (PNG 300 DPI + PDF) dos Marcos M1–M4.")
     ap.add_argument("--log-dir", type=Path, default=Path("logs"))
     ap.add_argument("--bench-csv", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, default=Path("docs/figures"))
+    ap.add_argument("--only-fig5", action="store_true", help="Regenera apenas fig5_handover_m5")
     args = ap.parse_args()
 
     bench_csv = args.bench_csv
@@ -423,10 +641,13 @@ def main() -> int:
         candidate = args.log_dir / "bench_cpu_vs_opencl.csv"
         bench_csv = candidate if candidate.exists() else Path("/tmp/bench_cpu_vs_opencl.csv")
 
-    plot_fig1_rtt(args.log_dir, args.out_dir)
-    plot_fig2_m3(args.log_dir, args.out_dir)
-    plot_fig3_m4(args.log_dir, args.out_dir)
-    plot_fig4_bench(bench_csv, args.out_dir)
+    if not args.only_fig5:
+        plot_fig1_rtt(args.log_dir, args.out_dir)
+        plot_fig2_m3(args.log_dir, args.out_dir)
+        plot_fig3_m4(args.log_dir, args.out_dir)
+        plot_fig4_bench(bench_csv, args.out_dir)
+    if (args.log_dir / "m5_handover_telemetry.csv").exists():
+        plot_fig5_m5(args.log_dir, args.out_dir)
 
     print(f"Figuras geradas em {args.out_dir}:")
     for p in sorted(args.out_dir.iterdir()):

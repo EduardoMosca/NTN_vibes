@@ -1,0 +1,5 @@
+# Rebuild incremental offline do cenário ns3_leo_isl_bridge.cc (Marco 6: --tap-sat3)
+FROM localhost/ntn5g-ns3-ubuntu24:latest
+COPY ns3_leo_isl_bridge.cc /opt/ns-3.43/scratch/ns3_leo_isl_bridge.cc
+WORKDIR /opt/ns-3.43
+RUN ./ns3 build -j 8 ns3_leo_isl_bridge

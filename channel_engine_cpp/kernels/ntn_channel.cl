@@ -33,7 +33,13 @@ __kernel void ntn_leo_channel(
     const float gain_start,
     const float gain_step,
     const float noise_std,
-    const uint rng_seed)
+    const uint rng_seed,
+    const int tdl_enabled,
+    const float2 h0,
+    const float2 h1,
+    const float2 h2,
+    const float2 h3,
+    const int4 tdl_delays)
 {
     const uint i = get_global_id(0);
     if (i >= count) {
@@ -72,6 +78,22 @@ __kernel void ntn_leo_channel(
         -xm1.y / 6.0f + 0.5f * x0.y - 0.5f * x1.y + x2.y / 6.0f);
 
     float2 sample = ((c3 * mu + c2) * mu + c1) * mu + c0;
+
+    if (tdl_enabled != 0) {
+        const long r_rs = (long)ring_size;
+        const long base = (long)i_0;
+        const long r1 = (base - (long)tdl_delays.y + r_rs) % r_rs;
+        const long r1n = (r1 - 1 + r_rs) % r_rs;
+        const long r2 = (base - (long)tdl_delays.z + r_rs) % r_rs;
+        const long r2n = (r2 - 1 + r_rs) % r_rs;
+        const long r3 = (base - (long)tdl_delays.w + r_rs) % r_rs;
+        const long r3n = (r3 - 1 + r_rs) % r_rs;
+
+        const float2 t1 = mix(ring[r1], ring[r1n], mu);
+        const float2 t2 = mix(ring[r2], ring[r2n], mu);
+        const float2 t3 = mix(ring[r3], ring[r3n], mu);
+        sample = cmul(sample, h0) + cmul(t1, h1) + cmul(t2, h2) + cmul(t3, h3);
+    }
 
     // Fase Doppler acumulada exatamente (integral linear de doppler_start + k*doppler_step).
     const double di = (double)i;

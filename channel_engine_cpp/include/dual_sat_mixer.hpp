@@ -38,4 +38,34 @@ void mix_dual_sat_dl(const Cf32* sat1,
                      std::size_t count,
                      const DualSatWeights& weights);
 
+/// Pesos normalizados (w1, w2, w3) para soma DL de constelação com 3 satélites (Marco 6),
+/// mantendo estritamente w1 + w2 + w3 <= 1.0 para evitar saturação da FFT do OAI UE.
+struct TriSatWeights {
+    float w1 = 1.0f;
+    float w2 = 0.0f;
+    float w3 = 0.0f;
+};
+
+TriSatWeights compute_safe_tri_dl_weights(double e1, double f1,
+                                          double e2, double f2,
+                                          double e3, double f3,
+                                          double min_elev_deg = 20.0);
+
+/// Perfil sequencial determinístico de ganho/feixe para dual handover XnAP (PCI=1 -> 2 -> 3):
+///   - stage <= 0: (0.85, 0.15, 0.00)
+///   - stage == 1: rampa cosseno de (0.85, 0.15, 0.00) -> (0.00, 0.85, 0.15) em ramp_s
+///   - stage >= 2: rampa cosseno de (0.00, 0.85, 0.15) -> (0.00, 0.15, 0.85) em ramp_s
+TriSatWeights compute_constellation_ho_weights(int stage,
+                                               double stage_elapsed_s,
+                                               double ramp_s,
+                                               float high_w = 0.85f,
+                                               float low_w = 0.15f);
+
+void mix_tri_sat_dl(const Cf32* sat1,
+                    const Cf32* sat2,
+                    const Cf32* sat3,
+                    Cf32* out,
+                    std::size_t count,
+                    const TriSatWeights& weights);
+
 } // namespace ntn

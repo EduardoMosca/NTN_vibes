@@ -1,0 +1,182 @@
+# Marco 6 — OCUDU gNB 1 (ns-sat-1: 10.53.10.1/24, PCI=1, gnb_id=411, nci=0x66c000)
+# Constelação LEO em cadeia: SAT1 (PCI=1) <-> SAT2 (PCI=2, 10.53.20.1) <-> SAT3 (PCI=3, 10.53.30.1)
+gnb_id: 411
+
+cu_cp:
+  amf:
+    addrs: 10.53.1.2
+    port: 38412
+    bind_addrs: 10.53.10.1
+    supported_tracking_areas:
+      - tac: 7
+        plmn_list:
+          - plmn: "00101"
+            tai_slice_support_list:
+              - sst: 1
+  xnap:
+    gateways:
+      - bind_addrs:
+          - 10.53.10.1
+        connections:
+          - peer_addrs:
+              - 10.53.20.1
+  f1ap:
+    ref_time_reporting:
+      enabled: true
+      event_type: periodic
+      periodicity_rf: 128
+  mobility:
+    trigger_handover_from_measurements: true
+    ntn_update_period_ms: 1000
+    cells:
+      - nr_cell_id: 0x66c000
+        periodic_report_cfg_id: 1
+        ncells:
+          - nr_cell_id: 0x670000
+            report_configs: [2]
+      - nr_cell_id: 0x670000
+        gnb_id_bit_length: 22
+        pci: 2
+        plmn: "00101"
+        tac: 7
+        band: 256
+        ssb_arfcn: 437090
+        ssb_scs: 15
+        ssb_period: 10
+        ssb_offset: 0
+        ssb_duration: 5
+        ntn:
+          satellite_idx: 0
+          reference_location:
+            latitude: -21.1275
+            longitude: -47.7603
+          polarization:
+            dl: lhcp
+            ul: rhcp
+    report_configs:
+      - report_cfg_id: 1
+        report_type: periodical
+        report_interval_ms: 1024
+      - report_cfg_id: 2
+        report_type: event_triggered
+        event_triggered_report_type: a3
+        meas_trigger_quantity: rsrp
+        meas_trigger_quantity_offset_db: 3
+        hysteresis_db: 0
+        time_to_trigger_ms: 100
+        report_interval_ms: 1024
+  inactivity_timer: 7200
+  request_pdu_session_timeout: 15
+  rrc:
+    rrc_procedure_guard_time_ms: 12800
+
+cu_up:
+  ngu:
+    socket:
+      - bind_addr: 10.53.10.1
+
+ru_sdr:
+  device_driver: zmq
+  device_args: tx_port=ipc:///tmp/ntn5g/sat1_dl_in.ipc,rx_port=ipc:///tmp/ntn5g/sat1_ul_out.ipc,base_srate=7.68e6
+  clock: default
+  sync: default
+  srate: 7.68
+  tx_gain: -12
+  rx_gain: 0
+
+ntn:
+  satellites:
+    - satellite_idx: 0
+      epoch_timestamp: "2026-12-24T07:00:00.000"
+      propagator_type: rk4
+      ephemeris_info_ecef:
+        pos_x: 4402751
+        pos_y: -4559182
+        pos_z: -2910651
+        vel_x: 0
+        vel_y: 0
+        vel_z: 0
+      ta_info:
+        ta_common: 0
+        ta_common_drift: 0
+        ta_common_drift_variant: 0
+
+cell_cfg:
+  pci: 1
+  dl_arfcn: 437000
+  band: 256
+  channel_bandwidth_MHz: 5
+  common_scs: 15
+  plmn: "00101"
+  tac: 7
+  nof_antennas_dl: 1
+  nof_antennas_ul: 1
+  ntn:
+    satellite_idx: 0
+    cell_specific_koffset: 30
+    ntn_ul_sync_validity_dur: 5
+    use_state_vector: true
+  sib:
+    si_window_length: 5
+    si_sched_info:
+      - si_period: 16
+        sib_mapping: 2
+      - si_period: 64
+        sib_mapping: 19
+        si_window_position: 2
+    sib2:
+  ssb:
+    ssb_period: 10
+  prach:
+    prach_config_index: 27
+    max_msg3_harq_retx: 0
+    zero_correlation_zone: 0
+  pdcch:
+    common:
+      ss1_n_candidates: [0, 0, 3, 0, 0]
+    dedicated:
+      ss2_n_candidates: [0, 0, 3, 0, 0]
+  pdsch:
+    mcs_table: qam256
+    nof_harqs: 32
+    max_nof_harq_retxs: 4
+    harq_feedback_disabled: false
+  pusch:
+    mcs_table: qam256
+    nof_harqs: 32
+    max_nof_harq_retxs: 4
+    harq_mode_b: false
+  pucch:
+    sr_period_ms: 80
+    resource_set_size: 7
+    nof_cell_res_set_configs: 1
+    f1_nof_cyclic_shifts: 1
+    f1_enable_occ: true
+    nof_cell_sr_res: 7
+    nof_cell_csi_res: 7
+  csi:
+    csi_rs_period: 80
+
+log:
+  filename: /tmp/ntn5g/gnb_m6_sat1.log
+  all_level: warning
+  radio_level: info
+  phy_level: info
+  rrc_level: info
+  xnap_level: info
+  ngap_level: info
+  cu_level: info
+  ntn_level: debug
+
+metrics:
+  autostart_stdout_metrics: true
+  enable_json: false
+
+pcap:
+  mac_enable: false
+  ngap_enable: false
+
+remote_control:
+  enabled: true
+  bind_addr: 10.99.0.11
+  port: 8001

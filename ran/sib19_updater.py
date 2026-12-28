@@ -34,9 +34,9 @@ def _handle_sig(_signum: int, _frame: object) -> None:
     running = False
 
 
-def build_ocudu_update(payload: dict, satellite_idx: int, use_neighbor: bool = False) -> dict:
-    if use_neighbor:
-        sat = payload["neighbor_satellites"][0]
+def build_ocudu_update(payload: dict, satellite_idx: int, neighbor_idx: int | None = None) -> dict:
+    if neighbor_idx is not None:
+        sat = payload["neighbor_satellites"][neighbor_idx]
         ep = sat["ephemeris_ecef"]
     else:
         sat = payload["serving_satellite"]
@@ -66,6 +66,7 @@ async def run_updater(
     telemetry_ep: str,
     ws_url: str,
     ws2_url: str | None,
+    ws3_url: str | None,
     satellite_idx: int,
     update_period_s: float,
 ) -> int:
@@ -78,9 +79,11 @@ async def run_updater(
     poller = zmq.Poller()
     poller.register(sub, zmq.POLLIN)
 
-    targets = [(ws_url, False)]
+    targets: list[tuple[str, int | None]] = [(ws_url, None)]
     if ws2_url:
-        targets.append((ws2_url, True))
+        targets.append((ws2_url, 0))
+    if ws3_url:
+        targets.append((ws3_url, 1))
 
     print(
         f"[SIB19-UPDATER] SUB {telemetry_ep} -> {[t[0] for t in targets]} "
@@ -92,17 +95,18 @@ async def run_updater(
     updates = 0
     latest_payload = None
 
-    async def send_one(url: str, payload: dict, is_neighbor: bool) -> None:
-        if is_neighbor and not payload.get("neighbor_satellites"):
+    async def send_one(url: str, payload: dict, neighbor_idx: int | None) -> None:
+        nbs = payload.get("neighbor_satellites") or []
+        if neighbor_idx is not None and neighbor_idx >= len(nbs):
             return
-        msg = build_ocudu_update(payload, satellite_idx, use_neighbor=is_neighbor)
+        msg = build_ocudu_update(payload, satellite_idx, neighbor_idx=neighbor_idx)
         async with websockets.connect(url, ping_interval=None, open_timeout=3) as ws:
             await ws.send(json.dumps(msg))
             try:
                 reply = await asyncio.wait_for(ws.recv(), timeout=2.0)
             except asyncio.TimeoutError:
                 reply = "<timeout>"
-        tag = "SAT2" if is_neighbor else "SAT1"
+        tag = f"SAT{neighbor_idx + 2}" if neighbor_idx is not None else "SAT1"
         print(f"[SIB19 {tag} #{updates:03d}] url={url} reply={reply}", flush=True)
 
     try:
@@ -141,12 +145,15 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Atualizador dinâmico de SIB19 via WebSocket do OCUDU")
     ap.add_argument("--telemetry", default="ipc:///tmp/ntn5g/orbital_telemetry.ipc")
     ap.add_argument("--ws-url", default="ws://127.0.0.1:8001")
-    ap.add_argument("--ws2-url", default=None, help="Segundo gNB WebSocket (Marco 4, ex.: ws://10.99.0.12:8001)")
+    ap.add_argument("--ws2-url", default=None, help="Segundo gNB WebSocket (Marco 4/5/6, ex.: ws://10.99.0.12:8001)")
+    ap.add_argument("--ws3-url", default=None, help="Terceiro gNB WebSocket (Marco 6, ex.: ws://10.99.0.13:8001)")
     ap.add_argument("--satellite-idx", type=int, default=0)
     ap.add_argument("--period-s", type=float, default=5.0)
     args = ap.parse_args()
 
-    return asyncio.run(run_updater(args.telemetry, args.ws_url, args.ws2_url, args.satellite_idx, args.period_s))
+    return asyncio.run(
+        run_updater(args.telemetry, args.ws_url, args.ws2_url, args.ws3_url, args.satellite_idx, args.period_s)
+    )
 
 
 if __name__ == "__main__":

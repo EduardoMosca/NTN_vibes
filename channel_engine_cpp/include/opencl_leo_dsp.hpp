@@ -28,6 +28,8 @@ public:
     OpenCLLeoDsp& operator=(const OpenCLLeoDsp&) = delete;
 
     void set_target_params(const LeoChannelParams& target, std::size_t ramp_samples = 76800);
+    void update_fast_params(float noise_std, bool tdl_enabled, const std::array<Cf32, 4>& tdl_taps);
+    void set_rng_seed(std::uint32_t seed) { rng_seed_ = (seed == 0u) ? 0xA5A55A5Au : seed; }
 
     void process(const Cf32* in, Cf32* out, std::size_t count) override;
     std::size_t delay_samples() const override { return static_cast<std::size_t>(current_.delay_samples + 0.5); }

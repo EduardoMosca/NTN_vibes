@@ -1,5 +1,6 @@
 #include "dual_sat_mixer.hpp"
 #include "dynamic_leo_dsp.hpp"
+#include "ntn_link_budget.hpp"
 #include "opencl_leo_dsp.hpp"
 
 #include <algorithm>
@@ -94,6 +95,7 @@ int main(int argc, char** argv) {
     int warmup = 25;
     int iters_override = 0;
     float awgn_std = 0.005f; // Exercita caminho completo Farrow + Doppler + FSPL + AWGN
+    std::string tdl_profile = "none";
     std::string csv_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -109,18 +111,29 @@ int main(int argc, char** argv) {
         else if (arg == "--warmup") warmup = std::stoi(next());
         else if (arg == "--iters") iters_override = std::stoi(next());
         else if (arg == "--noise-std") awgn_std = std::stof(next());
+        else if (arg == "--tdl-profile") tdl_profile = next();
         else {
-            std::cerr << "Usage: " << argv[0] << " [--csv path] [--warmup N] [--iters N] [--noise-std f]\n";
+            std::cerr << "Usage: " << argv[0] << " [--csv path] [--warmup N] [--iters N] [--noise-std f] [--tdl-profile none|ntn-tdl-d]\n";
             return 2;
         }
     }
 
+    const ntn::TdlProfile tdl_enum = ntn::parse_tdl_profile(tdl_profile);
+    const bool tdl_enabled = (tdl_enum == ntn::TdlProfile::NtnTdlD);
+    ntn::NtnTdlDFader bench_fader1(0x101u);
+    ntn::NtnTdlDFader bench_fader2(0x202u);
+
     const std::vector<std::size_t> block_sizes = {7680, 30720, 61440, 131072};
     const std::vector<std::string> modes = {"leo", "multi-leo"};
-    const ntn::LeoChannelParams p1{19394.37, +25000.0, 0.85f, awgn_std};
-    const ntn::LeoChannelParams p2{24120.62, -18500.0, 0.82f, awgn_std};
-    const ntn::LeoChannelParams p1_tgt{19450.11, +24650.0, 0.84f, awgn_std};
-    const ntn::LeoChannelParams p2_tgt{24065.28, -18150.0, 0.83f, awgn_std};
+    ntn::LeoChannelParams p1{19394.37, +25000.0, 0.85f, awgn_std};
+    ntn::LeoChannelParams p2{24120.62, -18500.0, 0.82f, awgn_std};
+    ntn::LeoChannelParams p1_tgt{19450.11, +24650.0, 0.84f, awgn_std};
+    ntn::LeoChannelParams p2_tgt{24065.28, -18150.0, 0.83f, awgn_std};
+    if (tdl_enabled) {
+        p1.tdl_enabled = p2.tdl_enabled = p1_tgt.tdl_enabled = p2_tgt.tdl_enabled = true;
+        p1.tdl_taps = p1_tgt.tdl_taps = bench_fader1.step(0.001, 7.0, 25000.0);
+        p2.tdl_taps = p2_tgt.tdl_taps = bench_fader2.step(0.001, 6.0, -18500.0);
+    }
     const ntn::DualSatWeights mix_w{0.52f, 0.48f};
 
 #ifdef NTN_HAS_OPENCL
@@ -131,6 +144,7 @@ int main(int argc, char** argv) {
 
     std::cout << "=== ntn5g_channel_engine Synthetic Benchmark ===\n";
     std::cout << "srate_hz=" << kSrate << " awgn_std=" << awgn_std
+              << " tdl=" << tdl_profile
               << " opencl=" << (has_gpu ? "available" : "unavailable")
               << " kernel=" << NTN_KERNEL_PATH << "\n\n";
     std::cout << std::left << std::setw(10) << "mode"

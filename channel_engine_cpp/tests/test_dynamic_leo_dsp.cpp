@@ -115,4 +115,39 @@ TEST(DynamicLeoDspTest, OpenClHandlesOversizedBlocksViaChunking) {
     EXPECT_LT(std::sqrt(err_sq / static_cast<double>(kOversized)), 1e-3);
     EXPECT_EQ(gpu.sample_slip(), 0u);
 }
+
+TEST(DynamicLeoDspTest, CpuVsOpenClTdlDParity) {
+    if (!ntn::OpenCLLeoDsp::is_available()) {
+        GTEST_SKIP() << "OpenCL GPU device not available in this environment";
+    }
+    constexpr double kSrate = 7.68e6;
+    constexpr std::size_t kBlock = 7680;
+    constexpr std::size_t kMaxDelay = 30000;
+    ntn::LeoChannelParams p{19394.37, 22876.4, 0.85f, 0.0f};
+    p.tdl_enabled = true;
+    p.tdl_delays = {{0, 2, 5, 9}};
+    p.tdl_taps = {{{0.85f, 0.12f}, {-0.25f, 0.20f}, {0.18f, -0.15f}, {-0.10f, 0.11f}}};
+
+    ntn::DynamicLeoDsp cpu(kSrate, kMaxDelay, p);
+    ntn::OpenCLLeoDsp gpu(kSrate, kMaxDelay, kBlock, p, NTN_KERNEL_PATH);
+
+    std::vector<ntn::Cf32> in(kBlock);
+    for (std::size_t i = 0; i < kBlock; ++i) {
+        in[i] = {std::sin(0.05f * static_cast<float>(i)), std::cos(0.03f * static_cast<float>(i))};
+    }
+
+    std::vector<ntn::Cf32> out_cpu(kBlock), out_gpu(kBlock);
+    for (int iter = 0; iter < 5; ++iter) {
+        cpu.process(in.data(), out_cpu.data(), kBlock);
+        gpu.process(in.data(), out_gpu.data(), kBlock);
+    }
+
+    double err_sq = 0.0;
+    for (std::size_t i = 0; i < kBlock; ++i) {
+        err_sq += static_cast<double>(std::norm(out_cpu[i] - out_gpu[i]));
+    }
+    const double rms = std::sqrt(err_sq / static_cast<double>(kBlock));
+    EXPECT_LT(rms, 1e-3);
+    EXPECT_EQ(gpu.sample_slip(), 0u);
+}
 #endif

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace ntn {
@@ -19,15 +20,27 @@ struct TelemetrySample {
     double doppler_ul_hz = 0.0;
     double fspl_dl_db = 154.8;
     double atmospheric_loss_db = 0.04;
-    // Satélite vizinho opcional (Marco 4: neighbor_satellites[0])
+    // Satélite vizinho opcional (Marco 4/5/6: neighbor_satellites[0])
     bool has_sat2 = false;
     double sat2_elevation_deg = 0.0;
+    double sat2_slant_range_m = 600000.0;
     double sat2_one_way_delay_us = 2001.384;
     double sat2_doppler_dl_hz = 0.0;
     double sat2_doppler_ul_hz = 0.0;
     double sat2_fspl_dl_db = 165.0;
+    // Terceiro satélite opcional (Marco 6: neighbor_satellites[1])
+    bool has_sat3 = false;
+    double sat3_elevation_deg = 0.0;
+    double sat3_slant_range_m = 600000.0;
+    double sat3_one_way_delay_us = 2001.384;
+    double sat3_doppler_dl_hz = 0.0;
+    double sat3_doppler_ul_hz = 0.0;
+    double sat3_fspl_dl_db = 165.0;
     bool valid = false;
 };
+
+/// Parser JSON `ntn.telemetry.v1` (exposto para testes unitários).
+bool parse_telemetry_json(std::string_view json, TelemetrySample& sample);
 
 /// Assinante ZMQ SUB em thread dedicada (não bloqueia o loop I/Q).
 class TelemetrySubscriber {

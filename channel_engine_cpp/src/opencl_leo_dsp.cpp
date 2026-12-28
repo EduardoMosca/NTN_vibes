@@ -41,7 +41,7 @@ OpenCLLeoDsp::OpenCLLeoDsp(double srate_hz,
                            const LeoChannelParams& initial_params,
                            const std::string& kernel_path)
     : srate_hz_(srate_hz),
-      ring_size_(max_delay_samples + max_block_samples + 16),
+      ring_size_(max_delay_samples + max_block_samples + 32),
       max_block_(max_block_samples),
       current_(initial_params),
       target_(initial_params) {
@@ -147,8 +147,11 @@ OpenCLLeoDsp::~OpenCLLeoDsp() {
 
 void OpenCLLeoDsp::set_target_params(const LeoChannelParams& target, std::size_t ramp_samples) {
     target_ = target;
-    target_.delay_samples = std::clamp(target_.delay_samples, 0.0, static_cast<double>(ring_size_ - max_block_ - 4));
+    target_.delay_samples = std::clamp(target_.delay_samples, 0.0, static_cast<double>(ring_size_ - max_block_ - 16));
     current_.noise_std = target_.noise_std;
+    current_.tdl_enabled = target_.tdl_enabled;
+    current_.tdl_taps = target_.tdl_taps;
+    current_.tdl_delays = target_.tdl_delays;
     if (ramp_samples == 0) {
         current_ = target_;
         delay_step_ = 0.0;
@@ -162,6 +165,15 @@ void OpenCLLeoDsp::set_target_params(const LeoChannelParams& target, std::size_t
     doppler_step_ = (target_.doppler_hz - current_.doppler_hz) * inv;
     gain_step_ = (target_.gain_linear - current_.gain_linear) * static_cast<float>(inv);
     ramp_remaining_ = ramp_samples;
+}
+
+void OpenCLLeoDsp::update_fast_params(float noise_std, bool tdl_enabled, const std::array<Cf32, 4>& tdl_taps) {
+    current_.noise_std = noise_std;
+    target_.noise_std = noise_std;
+    current_.tdl_enabled = tdl_enabled;
+    target_.tdl_enabled = tdl_enabled;
+    current_.tdl_taps = tdl_taps;
+    target_.tdl_taps = tdl_taps;
 }
 
 void OpenCLLeoDsp::process(const Cf32* in, Cf32* out, std::size_t count) {
@@ -215,6 +227,13 @@ void OpenCLLeoDsp::process(const Cf32* in, Cf32* out, std::size_t count) {
     const float g_step = (ramp_remaining_ > 0) ? gain_step_ : 0.0f;
     const cl_uint seed = rng_seed_++;
 
+    const cl_int tdl_en = current_.tdl_enabled ? 1 : 0;
+    const cl_float2 h0 = {{current_.tdl_taps[0].real(), current_.tdl_taps[0].imag()}};
+    const cl_float2 h1 = {{current_.tdl_taps[1].real(), current_.tdl_taps[1].imag()}};
+    const cl_float2 h2 = {{current_.tdl_taps[2].real(), current_.tdl_taps[2].imag()}};
+    const cl_float2 h3 = {{current_.tdl_taps[3].real(), current_.tdl_taps[3].imag()}};
+    const cl_int4 tdl_d = {{current_.tdl_delays[0], current_.tdl_delays[1], current_.tdl_delays[2], current_.tdl_delays[3]}};
+
     clSetKernelArg(kernel_, 0, sizeof(cl_mem), &ring_buf_);
     clSetKernelArg(kernel_, 1, sizeof(cl_uint), &rs);
     clSetKernelArg(kernel_, 2, sizeof(cl_uint), &bw);
@@ -230,6 +249,12 @@ void OpenCLLeoDsp::process(const Cf32* in, Cf32* out, std::size_t count) {
     clSetKernelArg(kernel_, 12, sizeof(float), &g_step);
     clSetKernelArg(kernel_, 13, sizeof(float), &current_.noise_std);
     clSetKernelArg(kernel_, 14, sizeof(cl_uint), &seed);
+    clSetKernelArg(kernel_, 15, sizeof(cl_int), &tdl_en);
+    clSetKernelArg(kernel_, 16, sizeof(cl_float2), &h0);
+    clSetKernelArg(kernel_, 17, sizeof(cl_float2), &h1);
+    clSetKernelArg(kernel_, 18, sizeof(cl_float2), &h2);
+    clSetKernelArg(kernel_, 19, sizeof(cl_float2), &h3);
+    clSetKernelArg(kernel_, 20, sizeof(cl_int4), &tdl_d);
 
     const std::size_t global_work = count;
     err = clEnqueueNDRangeKernel(queue_, kernel_, 1, nullptr, &global_work, nullptr, 0, nullptr, nullptr);

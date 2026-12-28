@@ -1,8 +1,11 @@
 #include "dual_sat_mixer.hpp"
 #include "dynamic_leo_dsp.hpp"
+#include "opencl_leo_dsp.hpp"
+#include "telemetry_subscriber.hpp"
 
 #include <gtest/gtest.h>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 TEST(DualSatMixerTest, WeightsAlwaysRespectSafeSumInvariant) {
@@ -77,4 +80,128 @@ TEST(DualSatMixerTest, HandoverGainProfileCrossesThresholdSafely) {
     // Verifica diferença >= 15 dB em favor do satélite alvo pós-rampa (supera Event A3 = 3 dB).
     const double delta_db = 20.0 * std::log10(static_cast<double>(w_end.w2) / static_cast<double>(w_end.w1));
     EXPECT_GT(delta_db, 14.0);
+}
+
+TEST(DualSatMixerTest, ConstellationThreeSatHandoverSequenceAndParity) {
+    // 1. Valida parsing JSON com objetos aninhados ephemeris_ecef para sat2 e sat3.
+    const std::string json = R"({
+      "seq": 42, "epoch_ms": 1700000000000,
+      "serving_satellite": {
+        "ephemeris_ecef": {"pos_x_m": 4700000, "pos_y_m": -4600000, "pos_z_m": -2100000, "vel_x_mps": 4200, "vel_y_mps": 1800, "vel_z_mps": 5500},
+        "link_metrics": {"elevation_deg": 54.0, "slant_range_m": 710000.0, "one_way_delay_us": 2368.3, "doppler_shift_dl_hz": -28000.0, "doppler_shift_ul_hz": -25500.0, "fspl_dl_db": 156.2}
+      },
+      "neighbor_satellites": [
+        {
+          "sat_id": "LEO-SAT-02",
+          "ephemeris_ecef": {"pos_x_m": 4650000, "pos_y_m": -4650000, "pos_z_m": -2150000, "vel_x_mps": 4300, "vel_y_mps": 1700, "vel_z_mps": 5550},
+          "elevation_deg": 62.0, "slant_range_m": 670000.0, "one_way_delay_us": 2234.9, "doppler_shift_dl_hz": -22600.0, "doppler_shift_ul_hz": -20600.0, "fspl_dl_db": 155.7
+        },
+        {
+          "sat_id": "LEO-SAT-03",
+          "ephemeris_ecef": {"pos_x_m": 4600000, "pos_y_m": -4700000, "pos_z_m": -2200000, "vel_x_mps": 4400, "vel_y_mps": 1600, "vel_z_mps": 5600},
+          "elevation_deg": 70.0, "slant_range_m": 635000.0, "one_way_delay_us": 2118.1, "doppler_shift_dl_hz": -16200.0, "doppler_shift_ul_hz": -14800.0, "fspl_dl_db": 155.2
+        }
+      ]
+    })";
+    ntn::TelemetrySample tel;
+    ASSERT_TRUE(ntn::parse_telemetry_json(json, tel));
+    EXPECT_TRUE(tel.valid);
+    EXPECT_TRUE(tel.has_sat2);
+    EXPECT_TRUE(tel.has_sat3);
+    EXPECT_NEAR(tel.elevation_deg, 54.0, 1e-3);
+    EXPECT_NEAR(tel.sat2_elevation_deg, 62.0, 1e-3);
+    EXPECT_NEAR(tel.sat3_elevation_deg, 70.0, 1e-3);
+    EXPECT_NEAR(tel.sat3_one_way_delay_us, 2118.1, 1e-3);
+    EXPECT_NEAR(tel.sat3_doppler_dl_hz, -16200.0, 1e-3);
+
+    // 2. Valida transição sequencial (0.85,0.15,0) -> (0,0.85,0.15) -> (0,0.15,0.85).
+    const auto s0 = ntn::compute_constellation_ho_weights(0, 0.0, 0.25);
+    EXPECT_NEAR(s0.w1, 0.85f, 1e-5f);
+    EXPECT_NEAR(s0.w2, 0.15f, 1e-5f);
+    EXPECT_NEAR(s0.w3, 0.00f, 1e-5f);
+    EXPECT_LE(s0.w1 + s0.w2 + s0.w3, 1.0f + 1e-6f);
+
+    const auto s1_mid = ntn::compute_constellation_ho_weights(1, 0.125, 0.25);
+    EXPECT_NEAR(s1_mid.w1, 0.425f, 1e-5f);
+    EXPECT_NEAR(s1_mid.w2, 0.50f, 1e-5f);
+    EXPECT_NEAR(s1_mid.w3, 0.075f, 1e-5f);
+    EXPECT_LE(s1_mid.w1 + s1_mid.w2 + s1_mid.w3, 1.0f + 1e-6f);
+
+    const auto s1_end = ntn::compute_constellation_ho_weights(1, 0.30, 0.25);
+    EXPECT_NEAR(s1_end.w1, 0.00f, 1e-5f);
+    EXPECT_NEAR(s1_end.w2, 0.85f, 1e-5f);
+    EXPECT_NEAR(s1_end.w3, 0.15f, 1e-5f);
+
+    const auto s2_end = ntn::compute_constellation_ho_weights(2, 0.30, 0.25);
+    EXPECT_NEAR(s2_end.w1, 0.00f, 1e-5f);
+    EXPECT_NEAR(s2_end.w2, 0.15f, 1e-5f);
+    EXPECT_NEAR(s2_end.w3, 0.85f, 1e-5f);
+    EXPECT_LE(s2_end.w1 + s2_end.w2 + s2_end.w3, 1.0f + 1e-6f);
+
+    // 2b. Verifica que pesos zero ignoram completamente o buffer inativo (mesmo com NaN).
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<ntn::Cf32> a(64, {0.4f, -0.2f});
+        std::vector<ntn::Cf32> b(64, {-0.1f, 0.6f});
+        std::vector<ntn::Cf32> bad(64, {qnan, qnan});
+        std::vector<ntn::Cf32> mix(64);
+        ntn::mix_tri_sat_dl(a.data(), b.data(), bad.data(), mix.data(), mix.size(), {0.85f, 0.15f, 0.0f});
+        for (const auto& v : mix) {
+            ASSERT_TRUE(std::isfinite(v.real()) && std::isfinite(v.imag()));
+            EXPECT_NEAR(v.real(), 0.85f * 0.4f + 0.15f * (-0.1f), 1e-6f);
+            EXPECT_NEAR(v.imag(), 0.85f * (-0.2f) + 0.15f * 0.6f, 1e-6f);
+        }
+        ntn::mix_tri_sat_dl(bad.data(), a.data(), b.data(), mix.data(), mix.size(), {0.0f, 0.85f, 0.15f});
+        for (const auto& v : mix) {
+            ASSERT_TRUE(std::isfinite(v.real()) && std::isfinite(v.imag()));
+            EXPECT_NEAR(v.real(), 0.85f * 0.4f + 0.15f * (-0.1f), 1e-6f);
+            EXPECT_NEAR(v.imag(), 0.85f * (-0.2f) + 0.15f * 0.6f, 1e-6f);
+        }
+    }
+
+    // 3. Paridade CPU vs OpenCL (se disponível) em 3 ramos independentes + NTN-TDL-D + mixer 3-sat.
+    constexpr double kSrate = 7.68e6;
+    constexpr std::size_t kCount = 7680;
+    const std::array<ntn::Cf32, 4> taps = {{{0.85f, 0.10f}, {0.30f, -0.15f}, {0.15f, 0.10f}, {0.05f, -0.05f}}};
+    const ntn::LeoChannelParams p1{15000.25, -28000.0, 0.90f, 0.0f, true, taps, {{0, 2, 5, 9}}};
+    const ntn::LeoChannelParams p2{14000.50, -22600.0, 0.95f, 0.0f, true, taps, {{0, 2, 5, 9}}};
+    const ntn::LeoChannelParams p3{13000.75, -16200.0, 1.00f, 0.0f, true, taps, {{0, 2, 5, 9}}};
+
+    std::vector<ntn::Cf32> in1(kCount), in2(kCount), in3(kCount);
+    for (std::size_t i = 0; i < kCount; ++i) {
+        const float t = static_cast<float>(i);
+        in1[i] = {0.3f * std::cos(0.11f * t), 0.3f * std::sin(0.11f * t)};
+        in2[i] = {0.3f * std::cos(0.17f * t), 0.3f * std::sin(0.17f * t)};
+        in3[i] = {0.3f * std::cos(0.23f * t), 0.3f * std::sin(0.23f * t)};
+    }
+
+    ntn::DynamicLeoDsp c1(kSrate, 30000, p1), c2(kSrate, 30000, p2), c3(kSrate, 30000, p3);
+    std::vector<ntn::Cf32> co1(kCount), co2(kCount), co3(kCount), cmix(kCount);
+    c1.process(in1.data(), co1.data(), kCount);
+    c2.process(in2.data(), co2.data(), kCount);
+    c3.process(in3.data(), co3.data(), kCount);
+    ntn::mix_tri_sat_dl(co1.data(), co2.data(), co3.data(), cmix.data(), kCount, s1_mid);
+    EXPECT_EQ(c1.sample_slip() + c2.sample_slip() + c3.sample_slip(), 0u);
+
+#ifdef NTN_HAS_OPENCL
+    if (ntn::OpenCLLeoDsp::is_available()) {
+        ntn::OpenCLLeoDsp g1(kSrate, 30000, 16384, p1, NTN_KERNEL_PATH);
+        ntn::OpenCLLeoDsp g2(kSrate, 30000, 16384, p2, NTN_KERNEL_PATH);
+        ntn::OpenCLLeoDsp g3(kSrate, 30000, 16384, p3, NTN_KERNEL_PATH);
+        std::vector<ntn::Cf32> go1(kCount), go2(kCount), go3(kCount), gmix(kCount);
+        g1.process(in1.data(), go1.data(), kCount);
+        g2.process(in2.data(), go2.data(), kCount);
+        g3.process(in3.data(), go3.data(), kCount);
+        ntn::mix_tri_sat_dl(go1.data(), go2.data(), go3.data(), gmix.data(), kCount, s1_mid);
+        EXPECT_EQ(g1.sample_slip() + g2.sample_slip() + g3.sample_slip(), 0u);
+
+        double mse = 0.0;
+        for (std::size_t i = 0; i < kCount; ++i) {
+            const auto d = cmix[i] - gmix[i];
+            mse += static_cast<double>(std::norm(d));
+        }
+        const double rms = std::sqrt(mse / static_cast<double>(kCount));
+        EXPECT_LT(rms, 1e-3);
+    }
+#endif
 }

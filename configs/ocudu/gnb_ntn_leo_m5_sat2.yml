@@ -121,7 +121,7 @@ cell_cfg:
     si_sched_info:
       - si_period: 16
         sib_mapping: 2
-      - si_period: 16
+      - si_period: 64
         sib_mapping: 19
         si_window_position: 2
     sib2:

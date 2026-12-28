@@ -26,6 +26,7 @@ endif()
 add_library(channel_engine_core STATIC
     src/fixed_delay_line.cpp
     src/dynamic_leo_dsp.cpp
+    src/ntn_link_budget.cpp
     src/opencl_leo_dsp.cpp
     src/dual_sat_mixer.cpp
     src/telemetry_subscriber.cpp
@@ -74,4 +75,8 @@ if(BUILD_TESTING)
     add_executable(test_dual_sat_mixer tests/test_dual_sat_mixer.cpp)
     target_link_libraries(test_dual_sat_mixer PRIVATE channel_engine_core GTest::gtest_main)
     add_test(NAME DualSatMixerTest COMMAND test_dual_sat_mixer)
+
+    add_executable(test_ntn_link_budget tests/test_ntn_link_budget.cpp)
+    target_link_libraries(test_ntn_link_budget PRIVATE channel_engine_core GTest::gtest_main)
+    add_test(NAME NtnLinkBudgetTest COMMAND test_ntn_link_budget)
 endif()

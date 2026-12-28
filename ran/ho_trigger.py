@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""Disparo determinístico de Handover XnAP via WebSocket remote_control do OCUDU (Marco 5).
+
+Fluxo:
+  1. Extrai o C-RNTI ativo do UE em gnb_m5_sat1.log (fallback: oaiue_stdout.log).
+  2. Aguarda `--delay-s` segundos de tráfego estável em PCI=1 com w=(0.85, 0.15).
+  3. Envia {"cmd": "trigger_handover", ...} para ws://10.99.0.11:8001 ainda com w=(0.85, 0.15)
+     para garantir entrega limpa de HandoverRequest/Ack -> RRCReconfiguration pelo PCI=1.
+  4. Aguarda `--ramp-lead-ms` (padrão 180 ms) e cria atomicamente `--trigger-file` para
+     o channel_engine_cpp iniciar a rampa curta (0.8 s) até w=(0.15, 0.85).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+import websockets
+
+
+_RE_PERIODIC_SLOT = re.compile(r"Run periodic config update task\b.*?\bslot=(\d+)\.(\d+)")
+_RE_SIB19_EPOCH = re.compile(r"SIB19 msg update,\s*NTN serving cell=\S+:.*?\bepoch_slot=(\d+)\.(\d+)")
+
+
+def parse_target_epoch_pair(lines: list[str], min_lead_frames: int) -> tuple[int, int] | None:
+    """Retorna (cur_sfn, ep_sfn) do último par válido (ep_sfn >= cur_sfn + lead e < 1016)."""
+    cur_sfn: int | None = None
+    best: tuple[int, int] | None = None
+    for line in lines:
+        m_cur = _RE_PERIODIC_SLOT.search(line)
+        if m_cur:
+            cur_sfn = int(m_cur.group(1))
+            continue
+        if cur_sfn is None:
+            continue
+        m_ep = _RE_SIB19_EPOCH.search(line)
+        if m_ep:
+            ep_sfn = int(m_ep.group(1))
+            if ep_sfn >= cur_sfn + min_lead_frames and ep_sfn < 1016:
+                best = (cur_sfn, ep_sfn)
+            cur_sfn = None
+    return best
+
+
+async def wait_for_future_target_epoch(
+    gnb2_log: Path, min_lead_frames: int, timeout_s: float = 15.0
+) -> tuple[int, int] | None:
+    """Aguarda um SIB19 msg update fresco no gNB alvo com epoch_slot futuro seguro (sem wrap-around)."""
+    start_pos = gnb2_log.stat().st_size if gnb2_log.exists() else 0
+    deadline = time.monotonic() + timeout_s
+    cur_sfn: int | None = None
+    partial = ""
+    seen_phases: list[int] = []
+    warned_short_phase = False
+
+    while time.monotonic() < deadline:
+        if gnb2_log.exists():
+            size = gnb2_log.stat().st_size
+            if size < start_pos:
+                start_pos = 0
+                cur_sfn = None
+                partial = ""
+            if size > start_pos:
+                with gnb2_log.open("r", encoding="utf-8", errors="ignore") as f:
+                    f.seek(start_pos)
+                    chunk = f.read()
+                    start_pos = f.tell()
+                data = partial + chunk
+                lines = data.splitlines(keepends=True)
+                if lines and not lines[-1].endswith("\n"):
+                    partial = lines.pop()
+                else:
+                    partial = ""
+                for line in lines:
+                    m_cur = _RE_PERIODIC_SLOT.search(line)
+                    if m_cur:
+                        cur_sfn = int(m_cur.group(1))
+                        continue
+                    if cur_sfn is None:
+                        continue
+                    m_ep = _RE_SIB19_EPOCH.search(line)
+                    if m_ep:
+                        ep_sfn = int(m_ep.group(1))
+                        phase = (ep_sfn - cur_sfn) % 1024
+                        seen_phases.append(phase)
+                        # Aceita apenas par fresco futuro sem wrap-around próximo de 1024 -> 0.
+                        if ep_sfn >= cur_sfn + min_lead_frames and ep_sfn < 1016:
+                            return (cur_sfn, ep_sfn)
+                        if not warned_short_phase and len(seen_phases) >= 3 and max(seen_phases) < min_lead_frames:
+                            print(
+                                f"AVISO: [HO-TRIGGER] Fase fixa SIB19 em {gnb2_log.name} é +{phase} frames "
+                                f"(< mínimo {min_lead_frames}); continuando espera até {timeout_s:.1f}s.",
+                                flush=True,
+                            )
+                            warned_short_phase = True
+                        cur_sfn = None
+        await asyncio.sleep(0.01)
+    return None
+
+
+def find_rnti(gnb_log: Path, ue_log: Path) -> int | None:
+    if gnb_log.exists():
+        txt = gnb_log.read_text(encoding="utf-8", errors="ignore")
+        matches = re.findall(r"c-rnti=0x([0-9a-fA-F]+)", txt)
+        if matches:
+            return int(matches[-1], 16)
+    if ue_log.exists():
+        txt = ue_log.read_text(encoding="utf-8", errors="ignore")
+        matches = re.findall(r"RNTI\s+0x([0-9a-fA-F]+).*NR_RRCSetup", txt)
+        if matches:
+            return int(matches[-1], 16)
+    return None
+
+
+def parse_kv_map(spec: str) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        k, v = item.split("=", 1)
+        out[int(k.strip())] = v.strip()
+    return out
+
+
+def parse_chain(spec: str) -> list[tuple[int, int]]:
+    hops: list[tuple[int, int]] = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        src, dst = item.split("->", 1)
+        hops.append((int(src.strip()), int(dst.strip())))
+    return hops
+
+
+async def wait_for_rnti_after_reconfig(gnb_log: Path, timeout_s: float = 20.0) -> int | None:
+    """Aguarda rrcReconfigurationComplete no gNB de origem pós-HO e retorna o C-RNTI mais recente."""
+    deadline = time.monotonic() + timeout_s
+    pat = re.compile(r"c-rnti=0x([0-9a-fA-F]+):\s*DCCH UL rrc(?:Reconfiguration|Reestablishment)Complete")
+    while time.monotonic() < deadline:
+        if gnb_log.exists():
+            txt = gnb_log.read_text(encoding="utf-8", errors="ignore")
+            matches = pat.findall(txt)
+            if matches:
+                return int(matches[-1], 16)
+        await asyncio.sleep(0.05)
+    return None
+
+
+def latest_active_rnti(gnb_log: Path, fallback: int) -> int:
+    """Atualiza C-RNTI caso tenha ocorrido re-establishment durante a janela de espera."""
+    if not gnb_log.exists():
+        return fallback
+    txt = gnb_log.read_text(encoding="utf-8", errors="ignore")
+    matches = re.findall(r"c-rnti=0x([0-9a-fA-F]+):\s*DCCH UL rrc(?:Reconfiguration|Reestablishment|Setup)Complete", txt)
+    if matches:
+        return int(matches[-1], 16)
+    return fallback
+
+
+async def execute_one_hop(
+    serving_pci: int,
+    target_pci: int,
+    ws_url: str,
+    gnb_log: Path,
+    gnb2_log: Path | None,
+    ue_log: Path,
+    plmn: str,
+    tac: int,
+    delay_s: float,
+    ramp_lead_ms: float,
+    epoch_lead_frames: int,
+    epoch_timeout_s: float,
+    rnti_timeout_s: float,
+    trigger_file: Path,
+    wait_reconfig: bool = False,
+) -> dict | None:
+    if wait_reconfig:
+        rnti = await wait_for_rnti_after_reconfig(gnb_log, timeout_s=rnti_timeout_s)
+    else:
+        deadline = time.monotonic() + rnti_timeout_s
+        rnti = None
+        while time.monotonic() < deadline:
+            rnti = find_rnti(gnb_log, ue_log)
+            if rnti is not None and rnti != 0:
+                break
+            await asyncio.sleep(0.1)
+
+    if rnti is None or rnti == 0:
+        print(
+            f"ERRO: [HO-TRIGGER] C-RNTI do UE não encontrado em {gnb_log} (PCI={serving_pci}).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+    print(
+        f"[HO-TRIGGER] PCI={serving_pci}->{target_pci}: UE C-RNTI=0x{rnti:04x} ({rnti}). "
+        f"Aguardando {delay_s:.1f}s em PCI={serving_pci}...",
+        flush=True,
+    )
+    await asyncio.sleep(delay_s)
+
+    target_cur_sfn: int | None = None
+    target_epoch_sfn: int | None = None
+    if gnb2_log is not None:
+        aligned = await wait_for_future_target_epoch(
+            gnb2_log, epoch_lead_frames, timeout_s=epoch_timeout_s
+        )
+        if aligned is not None:
+            target_cur_sfn, target_epoch_sfn = aligned
+            print(
+                f"[HO-TRIGGER] Alinhado ao SIB19 do PCI={target_pci}: cur_sfn={target_cur_sfn}, "
+                f"epoch_sfn={target_epoch_sfn} (+{target_epoch_sfn - target_cur_sfn} frames)",
+                flush=True,
+            )
+        else:
+            print(
+                f"ERRO: [HO-TRIGGER] Timeout ({epoch_timeout_s:.1f}s) aguardando SIB19 futuro válido em "
+                f"PCI={target_pci} ({gnb2_log}); abortando HO para evitar epoch_sfn no passado.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+
+    # Garante C-RNTI mais recente caso tenha mudado durante delay_s / alinhamento.
+    fresh_rnti = latest_active_rnti(gnb_log, rnti)
+    if fresh_rnti != rnti:
+        print(f"[HO-TRIGGER] C-RNTI atualizado em PCI={serving_pci}: 0x{rnti:04x} -> 0x{fresh_rnti:04x}", flush=True)
+        rnti = fresh_rnti
+
+    cmd = {
+        "cmd": "trigger_handover",
+        "serving_pci": serving_pci,
+        "rnti": rnti,
+        "target_pci": target_pci,
+        "plmn": plmn,
+        "tac": tac,
+    }
+
+    t_trigger = time.time()
+    print(f"[HO-TRIGGER] t={t_trigger:.3f} Enviando para {ws_url}: {json.dumps(cmd)}", flush=True)
+    async with websockets.connect(ws_url, ping_interval=None, open_timeout=3) as ws:
+        await ws.send(json.dumps(cmd))
+        try:
+            reply_raw = await asyncio.wait_for(ws.recv(), timeout=3.0)
+        except asyncio.TimeoutError:
+            reply_raw = '{"error":"timeout aguardando resposta"}'
+
+    t_reply = time.time()
+    print(f"[HO-TRIGGER] t={t_reply:.3f} ({(t_reply - t_trigger)*1000:.1f} ms) reply={reply_raw}", flush=True)
+
+    try:
+        reply_obj = json.loads(reply_raw)
+    except json.JSONDecodeError:
+        reply_obj = {"error": f"invalid json: {reply_raw}"}
+
+    if "error" in reply_obj:
+        print(f"ERRO: [HO-TRIGGER] OCUDU rejeitou trigger_handover: {reply_obj['error']}", file=sys.stderr, flush=True)
+        return None
+
+    await asyncio.sleep(ramp_lead_ms / 1000.0)
+    t_ramp = time.time()
+
+    ev = {
+        "rnti": rnti,
+        "rnti_hex": f"0x{rnti:04x}",
+        "serving_pci": serving_pci,
+        "target_pci": target_pci,
+        "t_trigger": t_trigger,
+        "t_reply": t_reply,
+        "t_ramp_start": t_ramp,
+        "ramp_lead_ms": ramp_lead_ms,
+        "target_cur_sfn": target_cur_sfn,
+        "target_epoch_sfn": target_epoch_sfn,
+        "reply": reply_obj,
+    }
+
+    tmp_path = trigger_file.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(ev), encoding="utf-8")
+    os.replace(tmp_path, trigger_file)
+    print(
+        f"[HO-TRIGGER] t={t_ramp:.3f} Trigger file criado ({trigger_file}) "
+        f"+{(t_ramp - t_trigger)*1000:.1f} ms após trigger_handover.",
+        flush=True,
+    )
+    return ev
+
+
+async def run(args: argparse.Namespace) -> int:
+    if args.chain:
+        hops = parse_chain(args.chain)
+        ws_map = parse_kv_map(args.ws_urls)
+        log_map = {k: Path(v) for k, v in parse_kv_map(args.gnb_logs).items()}
+        trig_files = [Path(p.strip()) for p in args.trigger_files.split(",") if p.strip()]
+        hop_delays = [float(x.strip()) for x in args.hop_delays.split(",") if x.strip()]
+        if len(trig_files) < len(hops):
+            print("ERRO: --trigger-files tem menos entradas que --chain.", file=sys.stderr, flush=True)
+            return 2
+
+        hop_events: list[dict] = []
+        for idx, (src_pci, dst_pci) in enumerate(hops):
+            delay_s = hop_delays[idx] if idx < len(hop_delays) else args.delay_s
+            ev = await execute_one_hop(
+                serving_pci=src_pci,
+                target_pci=dst_pci,
+                ws_url=ws_map[src_pci],
+                gnb_log=log_map[src_pci],
+                gnb2_log=log_map.get(dst_pci),
+                ue_log=args.ue_log,
+                plmn=args.plmn,
+                tac=args.tac,
+                delay_s=delay_s,
+                ramp_lead_ms=args.ramp_lead_ms,
+                epoch_lead_frames=args.epoch_lead_frames,
+                epoch_timeout_s=args.epoch_timeout_s,
+                rnti_timeout_s=args.rnti_timeout_s,
+                trigger_file=trig_files[idx],
+                wait_reconfig=(idx > 0),
+            )
+            if ev is None:
+                return 2
+            hop_events.append(ev)
+            if args.events_json:
+                args.events_json.write_text(
+                    json.dumps({"chain": args.chain, "hops": hop_events}, indent=2),
+                    encoding="utf-8",
+                )
+        return 0
+
+    gnb2_path = Path(args.gnb2_log) if args.gnb2_log else None
+    ev = await execute_one_hop(
+        serving_pci=args.serving_pci,
+        target_pci=args.target_pci,
+        ws_url=args.ws_url,
+        gnb_log=args.gnb_log,
+        gnb2_log=gnb2_path,
+        ue_log=args.ue_log,
+        plmn=args.plmn,
+        tac=args.tac,
+        delay_s=args.delay_s,
+        ramp_lead_ms=args.ramp_lead_ms,
+        epoch_lead_frames=args.epoch_lead_frames,
+        epoch_timeout_s=args.epoch_timeout_s,
+        rnti_timeout_s=args.rnti_timeout_s,
+        trigger_file=args.trigger_file,
+        wait_reconfig=False,
+    )
+    if ev is None:
+        return 2
+    if args.events_json:
+        args.events_json.write_text(json.dumps(ev, indent=2), encoding="utf-8")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Disparo XnAP trigger_handover sincronizado com rampa DL (M5/M6).")
+    ap.add_argument("--ws-url", default="ws://10.99.0.11:8001")
+    ap.add_argument("--gnb-log", type=Path, default=Path("/tmp/ntn5g/gnb_m5_sat1.log"))
+    ap.add_argument("--gnb2-log", default="/tmp/ntn5g/gnb_m5_sat2.log", help="Log do gNB2 alvo (vazio desabilita alinhamento)")
+    ap.add_argument("--epoch-lead-frames", type=int, default=12, help="Folga mínima de frames até epoch_slot do alvo")
+    ap.add_argument("--epoch-timeout-s", type=float, default=15.0, help="Timeout aguardando SIB19 futuro válido no alvo (s)")
+    ap.add_argument("--ue-log", type=Path, default=Path("/tmp/ntn5g/oaiue_stdout.log"))
+    ap.add_argument("--serving-pci", type=int, default=1)
+    ap.add_argument("--target-pci", type=int, default=2)
+    ap.add_argument("--plmn", default="00101")
+    ap.add_argument("--tac", type=int, default=7)
+    ap.add_argument("--delay-s", type=float, default=8.0, help="Tempo de tráfego estável antes do HO (s)")
+    ap.add_argument("--ramp-lead-ms", type=float, default=180.0, help="Atraso após trigger_handover antes da rampa (ms)")
+    ap.add_argument("--rnti-timeout-s", type=float, default=20.0)
+    ap.add_argument("--trigger-file", type=Path, default=Path("/tmp/ntn5g/ho_ramp_start"))
+    ap.add_argument("--events-json", type=Path, default=Path("/tmp/ntn5g/ho_events.json"))
+    # Modo cadeia (Marco 6: ex.: --chain 1->2,2->3)
+    ap.add_argument("--chain", default="", help="Cadeia de handovers, ex.: 1->2,2->3")
+    ap.add_argument("--ws-urls", default="", help="Mapa PCI=ws_url, ex.: 1=ws://10.99.0.11:8001,2=ws://10.99.0.12:8001,3=ws://10.99.0.13:8001")
+    ap.add_argument("--gnb-logs", default="", help="Mapa PCI=log_path")
+    ap.add_argument("--trigger-files", default="", help="Lista de trigger files separados por vírgula")
+    ap.add_argument("--hop-delays", default="", help="Lista de delays por salto em segundos separados por vírgula")
+    args = ap.parse_args()
+    return asyncio.run(run(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -222,12 +222,20 @@ def main() -> int:
     ap.add_argument("--ue-alt", type=float, default=DEFAULT_UE_ALT)
     ap.add_argument("--gnb-ws", default="ws://127.0.0.1:8001")
     ap.add_argument("--gnb2-ws", default="ws://10.99.0.12:8001")
+    ap.add_argument("--gnb3-ws", default="ws://10.99.0.13:8001")
     ap.add_argument("--multi-sat", action="store_true", help="Publica LEO-SAT-01 (descendo) e LEO-SAT-02 (subindo)")
-    ap.add_argument("--sat-sep-s", type=float, default=160.0, help="Separação orbital temporal entre SAT-01 e SAT-02 (s)")
+    ap.add_argument("--num-sats", type=int, default=0, help="Número de satélites (1, 2 ou 3; 0 = auto via --multi-sat)")
+    ap.add_argument("--sat-sep-s", type=float, default=160.0, help="Separação orbital temporal entre satélites adjacentes (s)")
     ap.add_argument("--isl-state", type=Path, default=None, help="JSON atualizado pelo ns-3 (isl_delay_ms)")
     ap.add_argument("--log-csv", type=Path, default=None, help="Arquivo CSV opcional para salvar telemetria")
     ap.add_argument("--print-first", action="store_true", help="Imprime parâmetros iniciais para o validate_m3a.sh")
     args = ap.parse_args()
+
+    num_sats = args.num_sats if args.num_sats > 0 else (2 if args.multi_sat else 1)
+    if num_sats < 1 or num_sats > 3:
+        print("ERRO: --num-sats deve ser 1, 2 ou 3", file=sys.stderr)
+        return 2
+    args.multi_sat = num_sats >= 2
 
     ue_ecef, r_sat, n_mean, inc_r, raan, u0 = build_circular_leo_pass(
         args.ue_lat, args.ue_lon, args.ue_alt, args.altitude_km, args.inclination_deg
@@ -267,7 +275,7 @@ def main() -> int:
             "fspl_dl_db",
             "isl_delay_ms",
         ]
-        if args.multi_sat:
+        if num_sats >= 2:
             header.extend(
                 [
                     "sat2_elev_deg",
@@ -277,10 +285,20 @@ def main() -> int:
                     "sat2_fspl_dl_db",
                 ]
             )
+        if num_sats >= 3:
+            header.extend(
+                [
+                    "sat3_elev_deg",
+                    "sat3_range_m",
+                    "sat3_doppler_dl_hz",
+                    "sat3_doppler_ul_hz",
+                    "sat3_fspl_dl_db",
+                ]
+            )
         csv_writer.writerow(header)
 
     print(
-        f"[TELEMETRY] PUB bound on {args.endpoint} (source={args.source}, "
+        f"[TELEMETRY] PUB bound on {args.endpoint} (source={args.source}, num_sats={num_sats}, "
         f"alt={args.altitude_km}km, interval={args.interval_ms}ms, t_start={args.t_start_s}s)",
         flush=True,
     )
@@ -328,35 +346,42 @@ def main() -> int:
                     pass
             payload["serving_satellite"]["link_metrics"]["isl_delay_ms"] = round(isl_delay_ms, 3)
 
-            if args.multi_sat and args.source == "analytic":
-                # LEO-SAT-02 vem atrás no mesmo plano orbital (sobe enquanto LEO-SAT-01 desce)
-                sat2_pos, sat2_vel = propagate_analytic_ecef(t_pass - args.sat_sep_s, r_sat, n_mean, inc_r, raan, u0)
-                p2 = build_payload(
-                    seq=seq,
-                    ue_lat_deg=args.ue_lat,
-                    ue_lon_deg=args.ue_lon,
-                    ue_alt_m=args.ue_alt,
-                    ue_ecef=ue_ecef,
-                    ue_up=ue_up,
-                    sat_pos=sat2_pos,
-                    sat_vel=sat2_vel,
-                    dl_freq_hz=DEFAULT_DL_FREQ_HZ,
-                    ul_freq_hz=DEFAULT_UL_FREQ_HZ,
-                    gnb_ws_endpoint=args.gnb2_ws,
-                    epoch_ms=epoch_ms,
-                )
-                s2 = p2["serving_satellite"]
-                payload["neighbor_satellites"] = [{
-                    "sat_id": "LEO-SAT-02",
-                    "gnb_ws_endpoint": args.gnb2_ws,
-                    "ephemeris_ecef": s2["ephemeris_ecef"],
-                    "elevation_deg": s2["link_metrics"]["elevation_deg"],
-                    "slant_range_m": s2["link_metrics"]["slant_range_m"],
-                    "one_way_delay_us": s2["link_metrics"]["one_way_delay_us"],
-                    "doppler_shift_dl_hz": s2["link_metrics"]["doppler_shift_dl_hz"],
-                    "doppler_shift_ul_hz": s2["link_metrics"]["doppler_shift_ul_hz"],
-                    "fspl_dl_db": s2["link_metrics"]["fspl_dl_db"],
-                }]
+            if num_sats >= 2 and args.source == "analytic":
+                neighbors = []
+                ws_list = [args.gnb2_ws, args.gnb3_ws]
+                for nb_idx in range(1, num_sats):
+                    sat_n_pos, sat_n_vel = propagate_analytic_ecef(
+                        t_pass - nb_idx * args.sat_sep_s, r_sat, n_mean, inc_r, raan, u0
+                    )
+                    pn = build_payload(
+                        seq=seq,
+                        ue_lat_deg=args.ue_lat,
+                        ue_lon_deg=args.ue_lon,
+                        ue_alt_m=args.ue_alt,
+                        ue_ecef=ue_ecef,
+                        ue_up=ue_up,
+                        sat_pos=sat_n_pos,
+                        sat_vel=sat_n_vel,
+                        dl_freq_hz=DEFAULT_DL_FREQ_HZ,
+                        ul_freq_hz=DEFAULT_UL_FREQ_HZ,
+                        gnb_ws_endpoint=ws_list[nb_idx - 1],
+                        epoch_ms=epoch_ms,
+                    )
+                    sn = pn["serving_satellite"]
+                    neighbors.append(
+                        {
+                            "sat_id": f"LEO-SAT-0{nb_idx + 1}",
+                            "gnb_ws_endpoint": ws_list[nb_idx - 1],
+                            "ephemeris_ecef": sn["ephemeris_ecef"],
+                            "elevation_deg": sn["link_metrics"]["elevation_deg"],
+                            "slant_range_m": sn["link_metrics"]["slant_range_m"],
+                            "one_way_delay_us": sn["link_metrics"]["one_way_delay_us"],
+                            "doppler_shift_dl_hz": sn["link_metrics"]["doppler_shift_dl_hz"],
+                            "doppler_shift_ul_hz": sn["link_metrics"]["doppler_shift_ul_hz"],
+                            "fspl_dl_db": sn["link_metrics"]["fspl_dl_db"],
+                        }
+                    )
+                payload["neighbor_satellites"] = neighbors
 
             pub.send_multipart([topic, json.dumps(payload).encode("utf-8")])
 
@@ -374,8 +399,8 @@ def main() -> int:
                     lm["fspl_dl_db"],
                     lm["isl_delay_ms"],
                 ]
-                if args.multi_sat:
-                    nb = payload["neighbor_satellites"][0] if payload["neighbor_satellites"] else {}
+                if num_sats >= 2:
+                    nb = payload["neighbor_satellites"][0] if len(payload["neighbor_satellites"]) >= 1 else {}
                     row_out.extend(
                         [
                             nb.get("elevation_deg", 0.0),
@@ -383,6 +408,17 @@ def main() -> int:
                             nb.get("doppler_shift_dl_hz", 0.0),
                             nb.get("doppler_shift_ul_hz", 0.0),
                             nb.get("fspl_dl_db", 0.0),
+                        ]
+                    )
+                if num_sats >= 3:
+                    nb3 = payload["neighbor_satellites"][1] if len(payload["neighbor_satellites"]) >= 2 else {}
+                    row_out.extend(
+                        [
+                            nb3.get("elevation_deg", 0.0),
+                            nb3.get("slant_range_m", 0.0),
+                            nb3.get("doppler_shift_dl_hz", 0.0),
+                            nb3.get("doppler_shift_ul_hz", 0.0),
+                            nb3.get("fspl_dl_db", 0.0),
                         ]
                     )
                 csv_writer.writerow(row_out)
@@ -399,15 +435,14 @@ def main() -> int:
                     f"vel=({ep['vel_x_mps']},{ep['vel_y_mps']},{ep['vel_z_mps']})",
                     flush=True,
                 )
-                if payload["neighbor_satellites"]:
-                    nb = payload["neighbor_satellites"][0]
-                    ep2 = nb["ephemeris_ecef"]
+                for idx_nb, nb in enumerate(payload["neighbor_satellites"], start=2):
+                    epn = nb["ephemeris_ecef"]
                     print(
-                        f"[INIT-SAT2] elev={nb['elevation_deg']:.2f}deg range={nb['slant_range_m']/1000:.3f}km "
+                        f"[INIT-SAT{idx_nb}] elev={nb['elevation_deg']:.2f}deg range={nb['slant_range_m']/1000:.3f}km "
                         f"delay_us={nb['one_way_delay_us']:.2f} doppler_dl={nb['doppler_shift_dl_hz']:.1f}Hz "
                         f"doppler_ul={nb['doppler_shift_ul_hz']:.1f}Hz "
-                        f"pos=({ep2['pos_x_m']},{ep2['pos_y_m']},{ep2['pos_z_m']}) "
-                        f"vel=({ep2['vel_x_mps']},{ep2['vel_y_mps']},{ep2['vel_z_mps']})",
+                        f"pos=({epn['pos_x_m']},{epn['pos_y_m']},{epn['pos_z_m']}) "
+                        f"vel=({epn['vel_x_mps']},{epn['vel_y_mps']},{epn['vel_z_mps']})",
                         flush=True,
                     )
             elif seq % 10 == 0:

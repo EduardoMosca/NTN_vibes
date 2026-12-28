@@ -2,17 +2,55 @@
 
 #include "i_channel_dsp.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace ntn {
 
+struct ExtrapolatedTelemetry {
+    double delay_samples = 0.0;
+    double doppler_hz = 0.0;
+    std::size_t ramp_samples = 0;
+};
+
+/// Extrapola telemetria orbital 1 passo à frente para compensar o atraso inerente
+/// da rampa linear [t_k, t_k + dt], evitando ta < 0 em órbitas descendentes.
+/// Na primeira amostra (!has_prev), dá snap imediato (ramp_samples = 0).
+inline ExtrapolatedTelemetry compute_zero_lag_target(double curr_delay_samples,
+                                                     double curr_doppler_hz,
+                                                     bool has_prev,
+                                                     double prev_delay_samples,
+                                                     double prev_doppler_hz,
+                                                     double max_delay_samples,
+                                                     double ta_margin_samples,
+                                                     std::size_t nominal_ramp_samples) {
+    if (!has_prev) {
+        return {
+            std::clamp(curr_delay_samples + ta_margin_samples, 0.0, max_delay_samples),
+            curr_doppler_hz,
+            0,
+        };
+    }
+    const double d_delta = std::clamp(curr_delay_samples - prev_delay_samples, -500.0, 500.0);
+    const double f_delta = std::clamp(curr_doppler_hz - prev_doppler_hz, -2000.0, 2000.0);
+    return {
+        std::clamp(curr_delay_samples + d_delta + ta_margin_samples, 0.0, max_delay_samples),
+        curr_doppler_hz + f_delta,
+        nominal_ramp_samples,
+    };
+}
+
 struct LeoChannelParams {
     double delay_samples = 0.0;   // Atraso fracionário em amostras (>= 0)
     double doppler_hz = 0.0;      // Desvio Doppler instantâneo em Hz
     float gain_linear = 1.0f;     // Ganho linear relativo (ex.: FSPL normalizado ao ápice)
     float noise_std = 0.0f;       // Desvio-padrão AWGN por componente I/Q (0 = sem ruído)
+    bool tdl_enabled = false;     // Filtro Rician 4-taps NTN-TDL-D (normalizado em potência)
+    std::array<Cf32, 4> tdl_taps = {{{1.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}}};
+    std::array<int, 4> tdl_delays = {{0, 2, 5, 9}};
 };
 
 /// Motor DSP LEO dinâmico (referência CPU):
@@ -28,6 +66,8 @@ public:
                   const LeoChannelParams& initial_params);
 
     void set_target_params(const LeoChannelParams& target, std::size_t ramp_samples = 76800);
+    void update_fast_params(float noise_std, bool tdl_enabled, const std::array<Cf32, 4>& tdl_taps);
+    void set_rng_seed(std::uint32_t seed) { rng_state_ = (seed == 0u) ? 0x9E3779B9u : seed; }
 
     void process(const Cf32* in, Cf32* out, std::size_t count) override;
     std::size_t delay_samples() const override { return static_cast<std::size_t>(current_.delay_samples + 0.5); }

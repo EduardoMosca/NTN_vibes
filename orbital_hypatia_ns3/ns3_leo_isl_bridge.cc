@@ -2,12 +2,12 @@
  * Cenário ns-3.43 (estilo Hypatia +Grid LEO ISL) com TapBridge UseBridge (single ou multi-satélite):
  *   SatEdge1 (tap-sat-1) --CSMA(10.53.10.0/24)--> SatNode[0] (10.53.10.254)
  *     --ISL0(10.60.1.0/30)--> SatNode[1] (10.53.20.254) <--CSMA(10.53.20.0/24)-- SatEdge2 (tap-sat-2, opcional)
- *     --ISL1(10.60.2.0/30)--> SatNode[2]
+ *     --ISL1(10.60.2.0/30)--> SatNode[2] (10.53.30.254) <--CSMA(10.53.30.0/24)-- SatEdge3 (tap-sat-3, opcional)
  *     --Feeder(10.60.3.0/30)--> GwNode (10.53.1.254)
  *     --CSMA(10.53.1.0/24)--> GwEdge (tap-gw-1)
  *
- * Sub-redes distintas (10.53.10.0/24 e 10.53.20.0/24) evitam conflito de ARP no XnAP e garantem
- * que tanto N2/N3 quanto XnAP atravessam diretamente os links ISL do ns-3.43.
+ * Sub-redes distintas (10.53.10.0/24, 10.53.20.0/24 e 10.53.30.0/24) evitam conflito de ARP no XnAP
+ * e garantem que N2/N3 e XnAP atravessam diretamente os links ISL do ns-3.43.
  */
 
 #include "ns3/core-module.h"
@@ -109,6 +109,7 @@ static void LoadTraceCsv(const std::string& path, std::vector<double>& out) {
 int main(int argc, char* argv[]) {
     std::string tap_sat = "tap-sat-1";
     std::string tap_sat2 = "";
+    std::string tap_sat3 = "";
     std::string tap_gw = "tap-gw-1";
     std::string trace_csv = "";
     std::string state_file = "/tmp/ntn5g/isl_state.json";
@@ -121,6 +122,7 @@ int main(int argc, char* argv[]) {
     CommandLine cmd(__FILE__);
     cmd.AddValue("tap-sat", "Linux tap device connected to br-sat-1", tap_sat);
     cmd.AddValue("tap-sat2", "Optional Linux tap device connected to br-sat-2 (Marco 4)", tap_sat2);
+    cmd.AddValue("tap-sat3", "Optional Linux tap device connected to br-sat-3 (Marco 6)", tap_sat3);
     cmd.AddValue("tap-gw", "Linux tap device connected to Open5GS bridge", tap_gw);
     cmd.AddValue("base-isl-ms", "Baseline one-way ISL+feeder delay (ms)", base_isl_ms);
     cmd.AddValue("amp-isl-ms", "Dynamic sinusoidal swing amplitude (ms, 0 = static)", amp_isl_ms);
@@ -134,7 +136,7 @@ int main(int argc, char* argv[]) {
     GlobalValue::Bind("SimulatorImplementationType", StringValue("ns3::RealtimeSimulatorImpl"));
     GlobalValue::Bind("ChecksumEnabled", BooleanValue(true));
 
-    NodeContainer sat_edge1, sat_edge2, gw_edge, sat_nodes, gw_node;
+    NodeContainer sat_edge1, sat_edge2, sat_edge3, gw_edge, sat_nodes, gw_node;
     sat_edge1.Create(1);
     gw_edge.Create(1);
     sat_nodes.Create(3);
@@ -158,6 +160,16 @@ int main(int argc, char* argv[]) {
         csma_sat2.SetChannelAttribute("DataRate", StringValue("1Gbps"));
         csma_sat2.SetChannelAttribute("Delay", TimeValue(MicroSeconds(10)));
         dev_sat2_csma = csma_sat2.Install(NodeContainer(sat_edge2.Get(0), sat_nodes.Get(1)));
+    }
+
+    // Lado satélite 3 opcional (Marco 6: L2 CSMA + TapBridge UseBridge em tap-sat-3)
+    NetDeviceContainer dev_sat3_csma;
+    if (!tap_sat3.empty()) {
+        sat_edge3.Create(1);
+        CsmaHelper csma_sat3;
+        csma_sat3.SetChannelAttribute("DataRate", StringValue("1Gbps"));
+        csma_sat3.SetChannelAttribute("Delay", TimeValue(MicroSeconds(10)));
+        dev_sat3_csma = csma_sat3.Install(NodeContainer(sat_edge3.Get(0), sat_nodes.Get(2)));
     }
 
     // Lado gateway (L2 CSMA + TapBridge UseBridge em tap-gw-1)
@@ -194,6 +206,15 @@ int main(int argc, char* argv[]) {
         ipv4_sat1->AddAddress(idx_sat1, Ipv4InterfaceAddress(Ipv4Address("10.53.20.254"), Ipv4Mask("255.255.255.0")));
     }
 
+    if (!tap_sat3.empty()) {
+        ipv4.SetBase("10.53.30.0", "255.255.255.0");
+        ipv4.Assign(NetDeviceContainer(dev_sat3_csma.Get(1)));
+        Ptr<Ipv4> ipv4_sat2 = sat_nodes.Get(2)->GetObject<Ipv4>();
+        uint32_t idx_sat2 = ipv4_sat2->GetInterfaceForDevice(dev_sat3_csma.Get(1));
+        ipv4_sat2->RemoveAddress(idx_sat2, 0);
+        ipv4_sat2->AddAddress(idx_sat2, Ipv4InterfaceAddress(Ipv4Address("10.53.30.254"), Ipv4Mask("255.255.255.0")));
+    }
+
     ipv4.SetBase("10.53.1.0", "255.255.255.0");
     ipv4.Assign(NetDeviceContainer(dev_gw_csma.Get(0)));
     Ptr<Ipv4> ipv4_gw = gw_node.Get(0)->GetObject<Ipv4>();
@@ -217,15 +238,19 @@ int main(int argc, char* argv[]) {
     uint32_t sat2_to_gw_if   = sat_nodes.Get(2)->GetObject<Ipv4>()->GetInterfaceForDevice(feeder.Get(0));
     uint32_t gw_to_sat2_if   = gw_node.Get(0)->GetObject<Ipv4>()->GetInterfaceForDevice(feeder.Get(1));
 
-    // SatNode[0]: alcanca Open5GS (10.53.1.0/24) e Sat2 (10.53.20.0/24) via ISL0
+    // SatNode[0]: alcanca Open5GS (10.53.1.0/24), Sat2 (10.53.20.0/24) e Sat3 (10.53.30.0/24) via ISL0
     static_rt.GetStaticRouting(sat_nodes.Get(0)->GetObject<Ipv4>())
         ->AddNetworkRouteTo(Ipv4Address("10.53.1.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.60.1.2"), sat0_to_sat1_if);
     static_rt.GetStaticRouting(sat_nodes.Get(0)->GetObject<Ipv4>())
         ->AddNetworkRouteTo(Ipv4Address("10.53.20.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.60.1.2"), sat0_to_sat1_if);
+    static_rt.GetStaticRouting(sat_nodes.Get(0)->GetObject<Ipv4>())
+        ->AddNetworkRouteTo(Ipv4Address("10.53.30.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.60.1.2"), sat0_to_sat1_if);
 
-    // SatNode[1]: alcança Open5GS via ISL1 e Sat1 via ISL0 (10.53.20.0/24 é diretamente conectado quando sat2 ativo)
+    // SatNode[1]: alcança Open5GS e Sat3 via ISL1 e Sat1 via ISL0 (10.53.20.0/24 é diretamente conectado quando sat2 ativo)
     static_rt.GetStaticRouting(sat_nodes.Get(1)->GetObject<Ipv4>())
         ->AddNetworkRouteTo(Ipv4Address("10.53.1.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.60.2.2"), sat1_to_sat2_if);
+    static_rt.GetStaticRouting(sat_nodes.Get(1)->GetObject<Ipv4>())
+        ->AddNetworkRouteTo(Ipv4Address("10.53.30.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.60.2.2"), sat1_to_sat2_if);
     static_rt.GetStaticRouting(sat_nodes.Get(1)->GetObject<Ipv4>())
         ->AddNetworkRouteTo(Ipv4Address("10.53.10.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.60.1.1"), sat1_to_sat0_if);
 
@@ -237,11 +262,13 @@ int main(int argc, char* argv[]) {
     static_rt.GetStaticRouting(sat_nodes.Get(2)->GetObject<Ipv4>())
         ->AddNetworkRouteTo(Ipv4Address("10.53.20.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.60.2.1"), sat2_to_sat1_if);
 
-    // GwNode: alcança Sat1 e Sat2 via feeder
+    // GwNode: alcança Sat1, Sat2 e Sat3 via feeder
     static_rt.GetStaticRouting(gw_node.Get(0)->GetObject<Ipv4>())
         ->AddNetworkRouteTo(Ipv4Address("10.53.10.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.60.3.1"), gw_to_sat2_if);
     static_rt.GetStaticRouting(gw_node.Get(0)->GetObject<Ipv4>())
         ->AddNetworkRouteTo(Ipv4Address("10.53.20.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.60.3.1"), gw_to_sat2_if);
+    static_rt.GetStaticRouting(gw_node.Get(0)->GetObject<Ipv4>())
+        ->AddNetworkRouteTo(Ipv4Address("10.53.30.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.60.3.1"), gw_to_sat2_if);
 
     // Instala TapBridges (modo UseBridge)
     TapBridgeHelper tap_bridge;
@@ -252,6 +279,11 @@ int main(int argc, char* argv[]) {
     if (!tap_sat2.empty()) {
         tap_bridge.SetAttribute("DeviceName", StringValue(tap_sat2));
         tap_bridge.Install(sat_edge2.Get(0), dev_sat2_csma.Get(0));
+    }
+
+    if (!tap_sat3.empty()) {
+        tap_bridge.SetAttribute("DeviceName", StringValue(tap_sat3));
+        tap_bridge.Install(sat_edge3.Get(0), dev_sat3_csma.Get(0));
     }
 
     tap_bridge.SetAttribute("DeviceName", StringValue(tap_gw));
@@ -276,6 +308,7 @@ int main(int argc, char* argv[]) {
 
     std::cout << "=== [NS3-ISL] Ready: " << tap_sat << " (10.53.10.254)"
               << (tap_sat2.empty() ? "" : " + " + tap_sat2 + " (10.53.20.254)")
+              << (tap_sat3.empty() ? "" : " + " + tap_sat3 + " (10.53.30.254)")
               << " <--3-hop ISL--> " << tap_gw << " (10.53.1.254)"
               << ", base_isl_ms=" << base_isl_ms << ", amp_isl_ms=" << amp_isl_ms << " ==="
               << std::endl;
