@@ -14,8 +14,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ACTION="${1:-up}"
+ACTION_ARG="${2:-}"
 
 NUM_SATS="${NUM_SATS:-3}"
+NUM_UES="${NUM_UES:-1}"
 IPC_DIR="${NTN_IPC_DIR:-/tmp/ntn5g}"
 UNDERLAY_NET="ntn-underlay"
 MGMT_NET="ntn-mgmt"
@@ -179,7 +181,7 @@ cleanup_docker_net() {
   echo "=== [Docker] Removendo exclusivamente containers e redes ntn-* ==="
   local ctrs=(ntn-oaiue ntn-channel ntn-ns3 ntn-open5gs)
   local sat_ctrs
-  sat_ctrs="$(docker ps -a --format '{{.Names}}' | grep -E '^ntn-sat[0-9]+$' || true)"
+  sat_ctrs="$(docker ps -a --format '{{.Names}}' | grep -E '^(ntn-sat[0-9]+|ntn-oaiue-[0-9]+)$' || true)"
   if [[ -n "${sat_ctrs}" ]]; then
     while IFS= read -r sc; do
       [[ -n "${sc}" ]] && ctrs+=("${sc}")
@@ -449,14 +451,32 @@ run_smoke() {
   echo "=== [Smoke 2a] CONCLUÍDO COM SUCESSO ==="
 }
 
+provision_ues() {
+  check_docker
+  local csv_path="${ACTION_ARG:-${SUBSCRIBER_CSV:-${PROJECT_ROOT}/configs/generated/subscriber_db_m8.csv}}"
+  if [[ ! -f "${csv_path}" ]]; then
+    echo "ERRO: CSV de assinantes não encontrado: ${csv_path}" >&2
+    exit 2
+  fi
+  if ! docker inspect -f '{{.State.Running}}' ntn-open5gs 2>/dev/null | grep -q true; then
+    echo "ERRO: container ntn-open5gs não está em execução." >&2
+    exit 1
+  fi
+  echo "=== [Docker] Provisionando assinantes Multi-UE em ntn-open5gs (${csv_path}) ==="
+  docker cp "${csv_path}" ntn-open5gs:/tmp/subscriber_db_m8.csv
+  docker exec ntn-open5gs python3 /open5gs/add_users.py --mongodb 127.0.0.1 --subscriber_data /tmp/subscriber_db_m8.csv
+  echo "  [OK] Assinantes provisionados (idempotente; 001010123456789 preservado)."
+}
+
 case "${ACTION}" in
-  build-images) build_images ;;
-  build-ran)    build_ran ;;
-  up)           setup_up ;;
-  smoke)        run_smoke ;;
-  down)         cleanup_docker_net ;;
+  build-images)  build_images ;;
+  build-ran)     build_ran ;;
+  up)            setup_up ;;
+  smoke)         run_smoke ;;
+  provision-ues) provision_ues ;;
+  down)          cleanup_docker_net ;;
   *)
-    echo "Uso: $0 [build-images|build-ran|up|smoke|down]" >&2
+    echo "Uso: $0 [build-images|build-ran|up|smoke|provision-ues [csv]|down]" >&2
     exit 2
     ;;
 esac

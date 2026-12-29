@@ -139,6 +139,62 @@ async def wait_for_future_target_epoch(
     return None
 
 
+_RE_UE_RNTI = re.compile(r"\[UE\s+\d+\]\s+RNTI\s+0x([0-9a-fA-F]+)")
+
+
+def find_ue_rnti_from_ue_log(ue_log: Path, start_offset: int = 0) -> int | None:
+    """Extrai o C-RNTI não-zero mais recente a partir do log próprio do OAI UE."""
+    if not ue_log.exists():
+        return None
+    size = ue_log.stat().st_size
+    off = start_offset if 0 <= start_offset <= size else 0
+    with ue_log.open("r", encoding="utf-8", errors="ignore") as f:
+        f.seek(off)
+        txt = f.read()
+    for m in reversed(_RE_UE_RNTI.findall(txt)):
+        val = int(m, 16)
+        if val != 0:
+            return val
+    return None
+
+
+def _gnb_confirmed_rnti(gnb_log: Path | None, rnti: int) -> bool:
+    if gnb_log is None or not gnb_log.exists():
+        return False
+    txt = gnb_log.read_text(encoding="utf-8", errors="ignore")
+    pat = re.compile(
+        rf"c-rnti=0x0*{rnti:x}:\s*DCCH UL rrc(?:Reconfiguration|Reestablishment|Setup)Complete",
+        re.IGNORECASE,
+    )
+    return pat.search(txt) is not None
+
+
+async def wait_for_ue_on_pci(
+    ue_log: Path,
+    gnb_log: Path | None,
+    pci: int,
+    min_ue_log_offset: int = 0,
+    timeout_s: float = 6.0,
+) -> int | None:
+    """Aguarda confirmação de que o UE específico sincronizou/concluiu RRC no PCI destino."""
+    deadline = time.monotonic() + timeout_s
+    pat_sync = re.compile(rf"Initial sync successful,\s*PCI:\s*{pci}\b")
+    while time.monotonic() < deadline:
+        if ue_log.exists():
+            size = ue_log.stat().st_size
+            off = min_ue_log_offset if 0 <= min_ue_log_offset <= size else 0
+            with ue_log.open("r", encoding="utf-8", errors="ignore") as f:
+                f.seek(off)
+                txt = f.read()
+            rnti = find_ue_rnti_from_ue_log(ue_log, start_offset=off)
+            if rnti is not None and _gnb_confirmed_rnti(gnb_log, rnti):
+                return rnti
+            if gnb_log is None and pat_sync.search(txt) and rnti is not None:
+                return rnti
+        await asyncio.sleep(0.05)
+    return find_ue_rnti_from_ue_log(ue_log, start_offset=min_ue_log_offset)
+
+
 def find_rnti(gnb_log: Path, ue_log: Path) -> int | None:
     if gnb_log.exists():
         txt = gnb_log.read_text(encoding="utf-8", errors="ignore")
@@ -335,30 +391,233 @@ async def execute_one_hop(
     return ev
 
 
+async def run_multi_ue(
+    args: argparse.Namespace,
+    hops: list[tuple[int, int]],
+    ws_map: dict[int, str],
+    log_map: dict[int, Path],
+    ue_log_map: dict[int, Path],
+    trig_templates: list[str],
+    hop_delays: list[float],
+) -> int:
+    if len(trig_templates) < len(hops):
+        print("ERRO: --trigger-template tem menos entradas que --chain.", file=sys.stderr, flush=True)
+        return 2
+
+    ue_ids = sorted(ue_log_map.keys())
+    print(
+        f"[HO-TRIGGER] Modo Multi-UE ativo: UEs={ue_ids}, chain={hops}, "
+        f"ue_stagger_s={args.ue_stagger_s:.1f}s",
+        flush=True,
+    )
+
+    all_events: list[dict] = []
+    by_ue: dict[str, list[dict]] = {str(u): [] for u in ue_ids}
+    ue_offsets: dict[int, int] = {u: 0 for u in ue_ids}
+    ue_rntis: dict[int, int | None] = {u: None for u in ue_ids}
+
+    for idx, (src_pci, dst_pci) in enumerate(hops):
+        delay_s = hop_delays[idx] if idx < len(hop_delays) else args.delay_s
+        print(
+            f"[HO-TRIGGER] Salto #{idx + 1} (PCI={src_pci}->{dst_pci}): "
+            f"aguardando {delay_s:.1f}s antes de iniciar UEs {ue_ids}...",
+            flush=True,
+        )
+        await asyncio.sleep(delay_s)
+
+        for u_pos, ue_idx in enumerate(ue_ids):
+            ue_log = ue_log_map[ue_idx]
+            if idx == 0:
+                deadline = time.monotonic() + args.rnti_timeout_s
+                rnti = None
+                while time.monotonic() < deadline:
+                    rnti = find_ue_rnti_from_ue_log(ue_log)
+                    if rnti is not None:
+                        break
+                    await asyncio.sleep(0.1)
+            else:
+                rnti = await wait_for_ue_on_pci(
+                    ue_log, log_map.get(src_pci), src_pci,
+                    min_ue_log_offset=ue_offsets[ue_idx],
+                    timeout_s=args.rnti_timeout_s,
+                )
+                if rnti is None:
+                    rnti = find_ue_rnti_from_ue_log(ue_log)
+
+            if rnti is None or rnti == 0:
+                print(
+                    f"ERRO: [HO-TRIGGER] UE{ue_idx} C-RNTI não encontrado em {ue_log} (PCI={src_pci}).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 2
+
+            gnb2_log = log_map.get(dst_pci)
+            target_cur_sfn: int | None = None
+            target_epoch_sfn: int | None = None
+            if gnb2_log is not None:
+                aligned = await wait_for_future_target_epoch(
+                    gnb2_log,
+                    args.epoch_lead_frames,
+                    timeout_s=args.epoch_timeout_s,
+                    min_fallback_frames=args.min_fallback_frames,
+                    phase_wait_s=args.phase_wait_s,
+                )
+                if aligned is not None:
+                    target_cur_sfn, target_epoch_sfn = aligned
+                    print(
+                        f"[HO-TRIGGER] UE{ue_idx} alinhado ao SIB19 do PCI={target_cur_sfn}->{target_epoch_sfn} "
+                        f"(+{target_epoch_sfn - target_cur_sfn} frames) para PCI={dst_pci}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"ERRO: [HO-TRIGGER] Timeout ({args.epoch_timeout_s:.1f}s) aguardando SIB19 futuro válido "
+                        f"em PCI={dst_pci} ({gnb2_log}) para UE{ue_idx}.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 2
+
+            # Atualiza C-RNTI mais recente no log próprio do UE antes do disparo.
+            fresh_rnti = find_ue_rnti_from_ue_log(ue_log)
+            if fresh_rnti is not None and fresh_rnti != rnti:
+                print(
+                    f"[HO-TRIGGER] UE{ue_idx} C-RNTI atualizado: 0x{rnti:04x} -> 0x{fresh_rnti:04x}",
+                    flush=True,
+                )
+                rnti = fresh_rnti
+
+            ue_log_offset = ue_log.stat().st_size if ue_log.exists() else 0
+            ws_url = ws_map[src_pci]
+            cmd = {
+                "cmd": "trigger_handover",
+                "serving_pci": src_pci,
+                "rnti": rnti,
+                "target_pci": dst_pci,
+                "plmn": args.plmn,
+                "tac": args.tac,
+            }
+            t_trigger = time.time()
+            print(
+                f"[HO-TRIGGER] [HOP #{idx + 1} UE{ue_idx}] t={t_trigger:.3f} -> {ws_url}: {json.dumps(cmd)}",
+                flush=True,
+            )
+            async with websockets.connect(ws_url, ping_interval=None, open_timeout=3) as ws:
+                await ws.send(json.dumps(cmd))
+                try:
+                    reply_raw = await asyncio.wait_for(ws.recv(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    reply_raw = '{"error":"timeout aguardando resposta"}'
+            t_reply = time.time()
+            print(
+                f"[HO-TRIGGER] [HOP #{idx + 1} UE{ue_idx}] t={t_reply:.3f} "
+                f"({(t_reply - t_trigger)*1000:.1f} ms) reply={reply_raw}",
+                flush=True,
+            )
+            try:
+                reply_obj = json.loads(reply_raw)
+            except json.JSONDecodeError:
+                reply_obj = {"error": f"invalid json: {reply_raw}"}
+            if "error" in reply_obj:
+                print(
+                    f"ERRO: [HO-TRIGGER] OCUDU rejeitou trigger_handover para UE{ue_idx}: {reply_obj['error']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 2
+
+            await asyncio.sleep(args.ramp_lead_ms / 1000.0)
+            t_ramp = time.time()
+            trig_path = Path(trig_templates[idx].replace("{ue}", str(ue_idx)))
+            ev = {
+                "hop": idx + 1,
+                "ue_idx": ue_idx,
+                "rnti": rnti,
+                "rnti_hex": f"0x{rnti:04x}",
+                "serving_pci": src_pci,
+                "target_pci": dst_pci,
+                "t_trigger": t_trigger,
+                "t_reply": t_reply,
+                "t_ramp_start": t_ramp,
+                "ramp_lead_ms": args.ramp_lead_ms,
+                "target_cur_sfn": target_cur_sfn,
+                "target_epoch_sfn": target_epoch_sfn,
+                "reply": reply_obj,
+            }
+            tmp_path = trig_path.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(ev), encoding="utf-8")
+            os.replace(tmp_path, trig_path)
+            print(
+                f"[HO-TRIGGER] [HOP #{idx + 1} UE{ue_idx}] t={t_ramp:.3f} Trigger criado ({trig_path}) "
+                f"+{(t_ramp - t_trigger)*1000:.1f} ms",
+                flush=True,
+            )
+
+            ue_offsets[ue_idx] = ue_log_offset
+            new_rnti = await wait_for_ue_on_pci(
+                ue_log, gnb2_log, dst_pci, min_ue_log_offset=ue_log_offset, timeout_s=6.0
+            )
+            ue_rntis[ue_idx] = new_rnti
+            if new_rnti is not None:
+                ev["target_rnti"] = new_rnti
+                ev["target_rnti_hex"] = f"0x{new_rnti:04x}"
+
+            all_events.append(ev)
+            by_ue[str(ue_idx)].append(ev)
+            if args.events_json:
+                args.events_json.write_text(
+                    json.dumps({"chain": args.chain, "hops": all_events, "by_ue": by_ue}, indent=2),
+                    encoding="utf-8",
+                )
+
+            if u_pos + 1 < len(ue_ids) and args.ue_stagger_s > 0.0:
+                await asyncio.sleep(args.ue_stagger_s)
+    return 0
+
+
 async def run(args: argparse.Namespace) -> int:
+    plan_data: dict = {}
     if args.ho_plan:
         plan_path = Path(args.ho_plan)
-        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
         if not args.chain:
-            args.chain = str(plan.get("chain", ""))
+            args.chain = str(plan_data.get("chain", ""))
         if not args.ws_urls:
-            args.ws_urls = str(plan.get("ws_urls", ""))
+            args.ws_urls = str(plan_data.get("ws_urls", ""))
         if not args.gnb_logs:
-            args.gnb_logs = str(plan.get("gnb_logs", ""))
+            args.gnb_logs = str(plan_data.get("gnb_logs", ""))
         if not args.trigger_files:
-            args.trigger_files = str(plan.get("trigger_files", ""))
+            args.trigger_files = str(plan_data.get("trigger_files", ""))
+        if not args.trigger_template and plan_data.get("per_ue_trigger_files"):
+            args.trigger_template = str(plan_data.get("per_ue_trigger_files", ""))
         if not args.hop_delays:
-            args.hop_delays = str(plan.get("hop_delays", ""))
+            args.hop_delays = str(plan_data.get("hop_delays", ""))
         if not args.chain:
             print(f"[HO-TRIGGER] ho_plan {plan_path} não possui saltos de handover.", flush=True)
             return 0
+
+    ue_log_map: dict[int, Path] = {}
+    if args.ue_logs:
+        ue_log_map = {k: Path(v) for k, v in parse_kv_map(args.ue_logs).items()}
+    elif args.ues_json:
+        ues_doc = json.loads(Path(args.ues_json).read_text(encoding="utf-8"))
+        for raw_u in ues_doc.get("ues", []):
+            uidx = int(raw_u["ue_idx"])
+            ue_log_map[uidx] = Path(f"/tmp/ntn5g/oaiue_ue{uidx}_stdout.log")
 
     if args.chain:
         hops = parse_chain(args.chain)
         ws_map = parse_kv_map(args.ws_urls)
         log_map = {k: Path(v) for k, v in parse_kv_map(args.gnb_logs).items()}
-        trig_files = [Path(p.strip()) for p in args.trigger_files.split(",") if p.strip()]
         hop_delays = [float(x.strip()) for x in args.hop_delays.split(",") if x.strip()]
+
+        if len(ue_log_map) >= 2:
+            tpl_src = args.trigger_template or args.trigger_files
+            trig_templates = [p.strip() for p in tpl_src.split(",") if p.strip()]
+            return await run_multi_ue(args, hops, ws_map, log_map, ue_log_map, trig_templates, hop_delays)
+
+        trig_files = [Path(p.strip()) for p in args.trigger_files.split(",") if p.strip()]
         if len(trig_files) < len(hops):
             print("ERRO: --trigger-files tem menos entradas que --chain.", file=sys.stderr, flush=True)
             return 2
@@ -387,6 +646,7 @@ async def run(args: argparse.Namespace) -> int:
             )
             if ev is None:
                 return 2
+            ev["hop"] = idx + 1
             hop_events.append(ev)
             if args.events_json:
                 args.events_json.write_text(
@@ -448,6 +708,11 @@ def main() -> int:
     ap.add_argument("--trigger-files", default="", help="Lista de trigger files separados por vírgula")
     ap.add_argument("--hop-delays", default="", help="Lista de delays por salto em segundos separados por vírgula")
     ap.add_argument("--ho-plan", default="", help="ho_plan.json gerado por ran/constellation_gen.py (Marco 7)")
+    # Modo Multi-UE (Marco 8)
+    ap.add_argument("--ues-json", default="", help="ues.json gerado por ran/ue_gen.py (Marco 8)")
+    ap.add_argument("--ue-logs", default="", help="Mapa ue_idx=log_path, ex.: 1=/tmp/ntn5g/oaiue_ue1_stdout.log,2=...")
+    ap.add_argument("--ue-stagger-s", type=float, default=2.0, help="Intervalo entre handovers de UEs consecutivos no mesmo salto (s)")
+    ap.add_argument("--trigger-template", default="", help="Lista CSV de templates de trigger com {ue}")
     args = ap.parse_args()
     return asyncio.run(run(args))
 

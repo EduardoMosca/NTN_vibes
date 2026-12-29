@@ -23,6 +23,12 @@ struct SatTelemetry {
     bool visible = false;
 };
 
+/// Telemetria por UE em matriz N_sat x M_UE (Marco 8: array `ues[]` em ntn.telemetry.v1).
+struct UeTelemetry {
+    int ue_idx = 1;
+    std::vector<SatTelemetry> sats;
+};
+
 /// Snapshot de telemetria orbital consumido pelo motor de canal (ntn.telemetry.v1).
 struct TelemetrySample {
     std::uint64_t seq = 0;
@@ -52,6 +58,8 @@ struct TelemetrySample {
     double sat3_fspl_dl_db = 165.0;
     // Array dinâmico N-satélite (Marco 7: campo `sats[]` em ntn.telemetry.v1)
     std::vector<SatTelemetry> sats;
+    // Array dinâmico Multi-UE 3D (Marco 8: campo `ues[]` em ntn.telemetry.v1)
+    std::vector<UeTelemetry> ues;
     bool valid = false;
 };
 

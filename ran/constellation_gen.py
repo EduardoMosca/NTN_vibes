@@ -372,6 +372,7 @@ def render_ocudu_yaml(
     epoch_utc_str: str,
     ipc_dir: str,
     validity_dur: int = 40,
+    log_prefix: str = "gnb_m7_sat",
 ) -> str:
     """Renderiza gnb_sat{i}.yml preservando todos os parâmetros validados de M5/M6."""
     idx = sat["index"]
@@ -565,7 +566,7 @@ cell_cfg:
     csi_rs_period: 80
 
 log:
-  filename: {ipc_dir}/gnb_m7_sat{idx}.log
+  filename: {ipc_dir}/{log_prefix}{idx}.log
   all_level: warning
   radio_level: info
   phy_level: info
@@ -943,9 +944,25 @@ def main() -> int:
     ap.add_argument("--ue-lat", type=float, default=DEFAULT_UE_LAT)
     ap.add_argument("--ue-lon", type=float, default=DEFAULT_UE_LON)
     ap.add_argument("--ue-alt", type=float, default=DEFAULT_UE_ALT)
+    ap.add_argument("--log-prefix", type=str, default="gnb_m7_sat", help="Prefixo dos arquivos de log do gNB")
+    # Multi-UE 3D (Marco 8)
+    ap.add_argument("--num-ues", type=int, default=1)
+    ap.add_argument("--ue-center-lat", type=float, default=None)
+    ap.add_argument("--ue-center-lon", type=float, default=None)
+    ap.add_argument("--ue-radius-km", type=float, default=5.0)
+    ap.add_argument("--ue-alt-m", type=float, default=None)
+    ap.add_argument("--ue-alt-std-m", type=float, default=0.0)
+    ap.add_argument("--ue-seed", type=int, default=42)
     ap.add_argument("--ipc-dir", type=str, default=DEFAULT_IPC_DIR)
     ap.add_argument("--out-dir", type=Path, default=Path("configs/generated"))
     args = ap.parse_args()
+
+    if args.ue_center_lat is not None:
+        args.ue_lat = args.ue_center_lat
+    if args.ue_center_lon is not None:
+        args.ue_lon = args.ue_center_lon
+    if args.ue_alt_m is not None:
+        args.ue_alt = args.ue_alt_m
 
     valid_durs = {5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 120, 180, 240, 900}
     if args.validity_dur not in valid_durs:
@@ -1033,14 +1050,40 @@ def main() -> int:
     for s in sats:
         yml_path = out_dir / f"gnb_sat{s['index']}.yml"
         yml_path.write_text(
-            render_ocudu_yaml(s, all_sats_by_idx, epoch_str, args.ipc_dir, validity_dur=args.validity_dur),
+            render_ocudu_yaml(
+                s,
+                all_sats_by_idx,
+                epoch_str,
+                args.ipc_dir,
+                validity_dur=args.validity_dur,
+                log_prefix=args.log_prefix,
+            ),
             encoding="utf-8",
         )
+
+    _self_dir = str(Path(__file__).resolve().parent)
+    if _self_dir not in sys.path:
+        sys.path.insert(0, _self_dir)
+    import ue_gen  # type: ignore
+
+    ue_doc = ue_gen.generate_ues(
+        num_ues=args.num_ues,
+        center_lat_deg=args.ue_lat,
+        center_lon_deg=args.ue_lon,
+        radius_km=args.ue_radius_km,
+        alt_m=args.ue_alt,
+        alt_std_m=args.ue_alt_std_m,
+        seed=args.ue_seed,
+        ipc_dir=args.ipc_dir,
+        out_dir=out_dir,
+    )
 
     topology = {
         "schema_version": "1.0",
         "mode": args.mode,
         "num_sats": len(sats),
+        "num_ues": args.num_ues,
+        "ues_file": "ues.json",
         "epoch_utc": epoch_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
         "window_s": args.window_s,
         "min_elev_deg": args.min_elev_deg,
@@ -1073,12 +1116,19 @@ def main() -> int:
     ho_hops = []
     chain_parts = []
     trig_files = []
+    per_ue_trig_templates = []
     for k in range(len(vis_sats) - 1):
         src, dst = vis_sats[k], vis_sats[k + 1]
         delay_s = 10.0 if k == 0 else 18.0
         trig_path = f"{args.ipc_dir}/ho_ramp_start" if k == 0 else f"{args.ipc_dir}/ho_ramp_start_{k + 1}"
+        ue_trig_tpl = (
+            f"{args.ipc_dir}/ho_ramp_start_ue{{ue}}"
+            if k == 0
+            else f"{args.ipc_dir}/ho_ramp_start_ue{{ue}}_{k + 1}"
+        )
         chain_parts.append(f"{src['pci']}->{dst['pci']}")
         trig_files.append(trig_path)
+        per_ue_trig_templates.append(ue_trig_tpl)
         ho_hops.append(
             {
                 "hop": k + 1,
@@ -1089,7 +1139,7 @@ def main() -> int:
                 "target_pci": dst["pci"],
                 "target_sat_id": dst["sat_id"],
                 "serving_ws_url": src["ws_url"],
-                "target_gnb_log": f"{args.ipc_dir}/gnb_m7_sat{dst['index']}.log",
+                "target_gnb_log": f"{args.ipc_dir}/{args.log_prefix}{dst['index']}.log",
                 "trigger_file": trig_path,
                 "approx_delay_s": delay_s,
             }
@@ -1099,20 +1149,24 @@ def main() -> int:
         "schema_version": "1.0",
         "mode": args.mode,
         "num_sats": len(sats),
+        "num_ues": args.num_ues,
+        "ues_file": "ues.json",
         "visible_sats": [s["index"] for s in vis_sats],
         "relay_only_sats": [s["index"] for s in relay_sats],
         "ho_chain_indices": [s["index"] for s in vis_sats],
         "chain": ",".join(chain_parts),
         "ws_urls": ",".join(f"{s['pci']}={s['ws_url']}" for s in sats),
-        "gnb_logs": ",".join(f"{s['pci']}={args.ipc_dir}/gnb_m7_sat{s['index']}.log" for s in sats),
+        "gnb_logs": ",".join(f"{s['pci']}={args.ipc_dir}/{args.log_prefix}{s['index']}.log" for s in sats),
         "trigger_files": ",".join(trig_files),
         "hop_delays": ",".join(str(h["approx_delay_s"]) for h in ho_hops),
         "hops": ho_hops,
     }
+    if args.num_ues > 1:
+        ho_plan["per_ue_trigger_files"] = ",".join(per_ue_trig_templates)
     (out_dir / "ho_plan.json").write_text(json.dumps(ho_plan, indent=2), encoding="utf-8")
 
     print(
-        f"[CONSTELLATION-GEN] mode={args.mode} num_sats={len(sats)} "
+        f"[CONSTELLATION-GEN] mode={args.mode} num_sats={len(sats)} num_ues={ue_doc['num_ues']} "
         f"visible={[s['index'] for s in vis_sats]} relay_only={[s['index'] for s in relay_sats]} "
         f"isl_links={len(isl_links)} gw_sat={gw_sat['index']} ({gw_sat['sat_id']}) "
         f"out_dir={out_dir}",
@@ -1125,6 +1179,14 @@ def main() -> int:
             f"xnap_peers={s['xnap_peers']}",
             flush=True,
         )
+    if args.num_ues > 1:
+        for ue in ue_doc["ues"]:
+            e, n, u = ue["enu_m"]
+            print(
+                f"  UE{ue['ue_idx']} ({ue['name']}): imsi={ue['imsi']} ip={ue['ip_hint']} "
+                f"ENU=({e:+.1f},{n:+.1f},{u:+.1f})m LLA=({ue['lat']:.6f},{ue['lon']:.6f},{ue['alt_m']:.2f}m)",
+                flush=True,
+            )
     return 0
 
 

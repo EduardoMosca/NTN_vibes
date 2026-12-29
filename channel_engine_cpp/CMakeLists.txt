@@ -79,4 +79,8 @@ if(BUILD_TESTING)
     add_executable(test_ntn_link_budget tests/test_ntn_link_budget.cpp)
     target_link_libraries(test_ntn_link_budget PRIVATE channel_engine_core GTest::gtest_main)
     add_test(NAME NtnLinkBudgetTest COMMAND test_ntn_link_budget)
+
+    add_executable(test_multi_ue_3d tests/test_multi_ue_3d.cpp)
+    target_link_libraries(test_multi_ue_3d PRIVATE channel_engine_core GTest::gtest_main)
+    add_test(NAME MultiUe3dTest COMMAND test_multi_ue_3d)
 endif()

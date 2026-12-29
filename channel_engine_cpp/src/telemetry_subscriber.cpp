@@ -127,44 +127,125 @@ std::string_view extract_array_object(std::string_view json, std::size_t arr_sta
     return {};
 }
 
+/// Localiza uma chave no nível raiz (depth == 1) do objeto JSON, evitando colisão
+/// com chaves aninhadas homônimas (ex.: `"sats"` top-level vs `"ues[].sats"`).
+std::size_t find_top_level_key(std::string_view json, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    int brace_depth = 0;
+    int bracket_depth = 0;
+    bool in_str = false;
+    bool escape = false;
+    for (std::size_t i = 0; i < json.size(); ++i) {
+        const char ch = json[i];
+        if (in_str) {
+            if (escape) {
+                escape = false;
+            } else if (ch == '\\') {
+                escape = true;
+            } else if (ch == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            if (brace_depth == 1 && bracket_depth == 0 &&
+                i + needle.size() <= json.size() &&
+                json.substr(i, needle.size()) == needle) {
+                std::size_t after = i + needle.size();
+                while (after < json.size() &&
+                       (json[after] == ' ' || json[after] == '\t' || json[after] == '\n' || json[after] == '\r')) {
+                    ++after;
+                }
+                if (after < json.size() && json[after] == ':') {
+                    return i;
+                }
+            }
+            in_str = true;
+        } else if (ch == '{') {
+            ++brace_depth;
+        } else if (ch == '}') {
+            --brace_depth;
+        } else if (ch == '[') {
+            ++bracket_depth;
+        } else if (ch == ']') {
+            --bracket_depth;
+        }
+    }
+    return std::string_view::npos;
+}
+
+void parse_sats_array(std::string_view json, std::size_t arr_start, std::vector<SatTelemetry>& out) {
+    out.clear();
+    if (arr_start == std::string_view::npos) {
+        return;
+    }
+    double v = 0.0;
+    for (std::size_t idx = 0;; ++idx) {
+        const std::string_view obj = extract_array_object(json, arr_start, idx);
+        if (obj.empty()) break;
+        SatTelemetry st;
+        st.index = static_cast<int>(idx + 1);
+        if (extract_number(obj, "index", v)) st.index = static_cast<int>(v);
+        if (extract_number(obj, "pci", v)) st.pci = static_cast<int>(v);
+        if (extract_number(obj, "elev_deg", v)) st.elev_deg = v;
+        if (extract_number(obj, "range_km", v)) st.range_km = v;
+        if (extract_number(obj, "delay_us", v)) st.delay_us = v;
+        if (extract_number(obj, "doppler_dl_hz", v)) st.doppler_dl_hz = v;
+        if (extract_number(obj, "doppler_ul_hz", v)) st.doppler_ul_hz = v;
+        if (extract_number(obj, "fspl_dl_db", v)) st.fspl_dl_db = v;
+        bool vis = false;
+        if (extract_bool(obj, "visible", vis)) {
+            st.visible = vis;
+        } else {
+            st.visible = (st.elev_deg >= 10.0);
+        }
+        out.push_back(st);
+    }
+}
+
 } // namespace
 
 bool parse_telemetry_json(std::string_view json, TelemetrySample& sample) {
     double v = 0.0;
     sample.sats.clear();
+    sample.ues.clear();
 
-    // Parseia array genérico `sats[]` (Marco 7) quando presente.
-    const std::size_t s_pos = json.find("\"sats\"");
+    // Parseia array genérico `sats[]` no nível raiz (Marco 7) quando presente.
+    const std::size_t s_pos = find_top_level_key(json, "sats");
     if (s_pos != std::string_view::npos) {
         const std::size_t arr_start = json.find('[', s_pos);
+        parse_sats_array(json, arr_start, sample.sats);
+    }
+
+    // Parseia array Multi-UE 3D `ues[]` no nível raiz (Marco 8) quando presente.
+    const std::size_t u_pos = find_top_level_key(json, "ues");
+    if (u_pos != std::string_view::npos) {
+        const std::size_t arr_start = json.find('[', u_pos);
         if (arr_start != std::string_view::npos) {
             for (std::size_t idx = 0;; ++idx) {
                 const std::string_view obj = extract_array_object(json, arr_start, idx);
                 if (obj.empty()) break;
-                SatTelemetry st;
-                st.index = static_cast<int>(idx + 1);
-                if (extract_number(obj, "index", v)) st.index = static_cast<int>(v);
-                if (extract_number(obj, "pci", v)) st.pci = static_cast<int>(v);
-                if (extract_number(obj, "elev_deg", v)) st.elev_deg = v;
-                if (extract_number(obj, "range_km", v)) st.range_km = v;
-                if (extract_number(obj, "delay_us", v)) st.delay_us = v;
-                if (extract_number(obj, "doppler_dl_hz", v)) st.doppler_dl_hz = v;
-                if (extract_number(obj, "doppler_ul_hz", v)) st.doppler_ul_hz = v;
-                if (extract_number(obj, "fspl_dl_db", v)) st.fspl_dl_db = v;
-                bool vis = false;
-                if (extract_bool(obj, "visible", vis)) {
-                    st.visible = vis;
-                } else {
-                    st.visible = (st.elev_deg >= 10.0);
+                UeTelemetry ut;
+                ut.ue_idx = static_cast<int>(idx + 1);
+                if (extract_number(obj, "ue_idx", v)) ut.ue_idx = static_cast<int>(v);
+                const std::size_t us_pos = find_top_level_key(obj, "sats");
+                if (us_pos != std::string_view::npos) {
+                    const std::size_t us_arr = obj.find('[', us_pos);
+                    parse_sats_array(obj, us_arr, ut.sats);
                 }
-                sample.sats.push_back(st);
+                if (!ut.sats.empty()) {
+                    sample.ues.push_back(std::move(ut));
+                }
             }
         }
     }
 
     const bool has_legacy_delay = extract_number(json, "one_way_delay_us", v);
-    if (!has_legacy_delay && sample.sats.empty()) {
+    if (!has_legacy_delay && sample.sats.empty() && sample.ues.empty()) {
         return false;
+    }
+    if (sample.sats.empty() && !sample.ues.empty()) {
+        sample.sats = sample.ues[0].sats;
     }
     if (has_legacy_delay) {
         sample.one_way_delay_us = v;

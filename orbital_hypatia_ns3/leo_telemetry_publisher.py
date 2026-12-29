@@ -227,6 +227,39 @@ def run_topology_mode(args: argparse.Namespace) -> int:
     ue_alt = float(ue_lla.get("altitude_m", args.ue_alt))
     ue_ecef = lla_to_ecef(ue_lat, ue_lon, ue_alt)
     ue_up = ecef_up_vector(ue_lat, ue_lon)
+
+    ues_cfg: list[dict] = []
+    if args.ues is not None:
+        ues_path: Path = args.ues
+        if not ues_path.exists():
+            print(f"ERRO: ues.json não encontrado: {ues_path}", file=sys.stderr)
+            return 2
+        ues_doc = json.loads(ues_path.read_text(encoding="utf-8"))
+        for raw_u in ues_doc.get("ues", []):
+            u_lat = float(raw_u["lat"])
+            u_lon = float(raw_u["lon"])
+            u_alt = float(raw_u["alt_m"])
+            if isinstance(raw_u.get("ecef_m"), (list, tuple)) and len(raw_u["ecef_m"]) == 3:
+                u_ecef = np.array([float(raw_u["ecef_m"][0]), float(raw_u["ecef_m"][1]), float(raw_u["ecef_m"][2])], dtype=np.float64)
+            else:
+                u_ecef = lla_to_ecef(u_lat, u_lon, u_alt)
+            ues_cfg.append(
+                {
+                    "ue_idx": int(raw_u["ue_idx"]),
+                    "lat": u_lat,
+                    "lon": u_lon,
+                    "alt_m": u_alt,
+                    "ecef": u_ecef,
+                    "up": ecef_up_vector(u_lat, u_lon),
+                }
+            )
+        if ues_cfg:
+            ue_lat = ues_cfg[0]["lat"]
+            ue_lon = ues_cfg[0]["lon"]
+            ue_alt = ues_cfg[0]["alt_m"]
+            ue_ecef = ues_cfg[0]["ecef"]
+            ue_up = ues_cfg[0]["up"]
+
     min_elev_deg = float(args.min_elev_deg if args.min_elev_deg is not None else topo.get("min_elev_deg", 10.0))
     isl_links = topo.get("isl_links", [])
     feeder_cfg = topo.get("feeder_link", {})
@@ -270,9 +303,36 @@ def run_topology_mode(args: argparse.Namespace) -> int:
             header.extend([f"sat{i}_elev_deg", f"sat{i}_range_m", f"sat{i}_doppler_dl_hz", f"sat{i}_visible"])
         csv_writer.writerow(header)
 
+    ue_csv_files: dict[int, object] = {}
+    ue_csv_writers: dict[int, csv.writer] = {}
+    if args.ue_log_csv_dir and ues_cfg:
+        args.ue_log_csv_dir.mkdir(parents=True, exist_ok=True)
+        for u_entry in ues_cfg:
+            uidx = u_entry["ue_idx"]
+            uf = (args.ue_log_csv_dir / f"m8_tel_ue{uidx}.csv").open("w", encoding="utf-8", newline="")
+            uw = csv.writer(uf)
+            u_header = ["seq", "epoch_ms", "t_pass_s", "isl_delay_ms"]
+            for s_cfg in sats_cfg:
+                i = int(s_cfg["index"])
+                u_header.extend(
+                    [
+                        f"sat{i}_elev_deg",
+                        f"sat{i}_range_m",
+                        f"sat{i}_delay_us",
+                        f"sat{i}_doppler_dl_hz",
+                        f"sat{i}_doppler_ul_hz",
+                        f"sat{i}_fspl_dl_db",
+                        f"sat{i}_visible",
+                    ]
+                )
+            uw.writerow(u_header)
+            ue_csv_files[uidx] = uf
+            ue_csv_writers[uidx] = uw
+
     print(
         f"[TELEMETRY-M7] PUB bound on {args.endpoint} (topology={topo_path}, num_sats={len(sats_cfg)}, "
-        f"mode={topo.get('mode', '?')}, min_elev={min_elev_deg}deg, interval={args.interval_ms}ms)",
+        f"num_ues={len(ues_cfg) if ues_cfg else 1}, mode={topo.get('mode', '?')}, "
+        f"min_elev={min_elev_deg}deg, interval={args.interval_ms}ms)",
         flush=True,
     )
 
@@ -294,6 +354,7 @@ def run_topology_mode(args: argparse.Namespace) -> int:
             ts_prop = base_epoch + dt.timedelta(seconds=t_elapsed)
 
             pos_map: dict[int, np.ndarray] = {}
+            vel_map: dict[int, np.ndarray] = {}
             sats_out: list[dict] = []
             neighbors_legacy: list[dict] = []
             serving_legacy: dict | None = None
@@ -306,6 +367,7 @@ def run_topology_mode(args: argparse.Namespace) -> int:
                 else:
                     pos, vel = propagate_walker_ecef_compat(t_elapsed, orb)
                 pos_map[idx] = pos
+                vel_map[idx] = vel
                 lm = cg.compute_link_metrics(pos, vel, ue_ecef, ue_up, DEFAULT_DL_FREQ_HZ, DEFAULT_UL_FREQ_HZ)
                 visible = bool(lm["elevation_deg"] >= min_elev_deg)
                 sat_entry = {
@@ -403,6 +465,40 @@ def run_topology_mode(args: argparse.Namespace) -> int:
             if serving_legacy is not None:
                 serving_legacy["link_metrics"]["isl_delay_ms"] = round(isl_delay_ms, 3)
 
+            ues_out: list[dict] = []
+            if ues_cfg:
+                for u_entry in ues_cfg:
+                    u_sats: list[dict] = []
+                    for s_cfg in sats_cfg:
+                        idx = int(s_cfg["index"])
+                        lm_u = cg.compute_link_metrics(
+                            pos_map[idx], vel_map[idx], u_entry["ecef"], u_entry["up"],
+                            DEFAULT_DL_FREQ_HZ, DEFAULT_UL_FREQ_HZ,
+                        )
+                        u_sats.append(
+                            {
+                                "id": s_cfg["sat_id"],
+                                "index": idx,
+                                "pci": int(s_cfg["pci"]),
+                                "elev_deg": round(lm_u["elevation_deg"], 3),
+                                "range_km": round(lm_u["slant_range_m"] / 1000.0, 4),
+                                "delay_us": round(lm_u["one_way_delay_us"], 3),
+                                "doppler_dl_hz": round(lm_u["doppler_dl_hz"], 3),
+                                "doppler_ul_hz": round(lm_u["doppler_ul_hz"], 3),
+                                "fspl_dl_db": round(lm_u["fspl_dl_db"], 3),
+                                "visible": bool(lm_u["elevation_deg"] >= min_elev_deg),
+                            }
+                        )
+                    ues_out.append(
+                        {
+                            "ue_idx": u_entry["ue_idx"],
+                            "lat": u_entry["lat"],
+                            "lon": u_entry["lon"],
+                            "alt_m": u_entry["alt_m"],
+                            "sats": u_sats,
+                        }
+                    )
+
             payload = {
                 "schema_version": "1.0",
                 "seq": seq,
@@ -414,7 +510,32 @@ def run_topology_mode(args: argparse.Namespace) -> int:
                 "neighbor_satellites": neighbors_legacy,
                 "sats": sats_out,
             }
+            if ues_out:
+                payload["ues"] = ues_out
             pub.send_multipart([topic, json.dumps(payload).encode("utf-8")])
+
+            if ue_csv_writers and ues_out:
+                for u_out in ues_out:
+                    uidx = int(u_out["ue_idx"])
+                    uw = ue_csv_writers.get(uidx)
+                    if uw is None:
+                        continue
+                    urow = [seq, epoch_ms, f"{t_elapsed:.2f}", round(isl_delay_ms, 3)]
+                    for st in u_out["sats"]:
+                        urow.extend(
+                            [
+                                st["elev_deg"],
+                                round(st["range_km"] * 1000.0, 3),
+                                st["delay_us"],
+                                st["doppler_dl_hz"],
+                                st["doppler_ul_hz"],
+                                st["fspl_dl_db"],
+                                int(st["visible"]),
+                            ]
+                        )
+                    uw.writerow(urow)
+                    if seq % 10 == 0:
+                        ue_csv_files[uidx].flush()  # type: ignore[attr-defined]
 
             if csv_writer and serving_legacy is not None:
                 lm0 = serving_legacy["link_metrics"]
@@ -440,20 +561,38 @@ def run_topology_mode(args: argparse.Namespace) -> int:
                         f"vel=({st['vel_ecef'][0]},{st['vel_ecef'][1]},{st['vel_ecef'][2]})",
                         flush=True,
                     )
+                for u_out in ues_out:
+                    st0 = u_out["sats"][0]
+                    print(
+                        f"[INIT-UE{u_out['ue_idx']}] sat1_elev={st0['elev_deg']:.3f}deg "
+                        f"sat1_range_km={st0['range_km']:.4f}km sat1_delay_us={st0['delay_us']:.3f} "
+                        f"sat1_doppler_dl={st0['doppler_dl_hz']:.1f}Hz sat1_doppler_ul={st0['doppler_ul_hz']:.1f}Hz",
+                        flush=True,
+                    )
             elif seq % 10 == 0:
                 s0 = sats_out[0]
                 vis_str = ",".join(f"S{st['index']}:{st['elev_deg']:.1f}°({'V' if st['visible'] else 'R'})" for st in sats_out)
-                print(
-                    f"[TEL-M7 #{seq:04d}] t=+{t_elapsed:.1f}s sat1_elev={s0['elev_deg']:.2f}deg "
-                    f"doppler_dl={s0['doppler_dl_hz']:+.1f}Hz {vis_str} feeder={feeder_ms:.2f}ms",
-                    flush=True,
-                )
+                if len(ues_out) > 1:
+                    ue_dop_str = " ".join(f"ue{u_out['ue_idx']}_dop={u_out['sats'][0]['doppler_dl_hz']:+.1f}Hz" for u_out in ues_out)
+                    print(
+                        f"[TEL-M8 #{seq:04d}] t=+{t_elapsed:.1f}s sat1_elev={s0['elev_deg']:.2f}deg "
+                        f"doppler_dl={s0['doppler_dl_hz']:+.1f}Hz {ue_dop_str} {vis_str} feeder={feeder_ms:.2f}ms",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[TEL-M7 #{seq:04d}] t=+{t_elapsed:.1f}s sat1_elev={s0['elev_deg']:.2f}deg "
+                        f"doppler_dl={s0['doppler_dl_hz']:+.1f}Hz {vis_str} feeder={feeder_ms:.2f}ms",
+                        flush=True,
+                    )
 
             seq += 1
             sleep_s = (t_wall0 + seq * dt_s) - time.monotonic()
             if sleep_s > 0:
                 time.sleep(sleep_s)
     finally:
+        for uf in ue_csv_files.values():
+            uf.close()  # type: ignore[attr-defined]
         if csv_file:
             csv_file.close()
         pub.close()
@@ -496,6 +635,8 @@ def main() -> int:
     ap.add_argument("--sat-sep-s", type=float, default=160.0, help="Separação orbital temporal entre satélites adjacentes (s)")
     ap.add_argument("--isl-state", type=Path, default=None, help="JSON atualizado pelo ns-3 (isl_delay_ms)")
     ap.add_argument("--topology", type=Path, default=None, help="topology.json N-sat (Marco 7 Walker/TLE)")
+    ap.add_argument("--ues", type=Path, default=None, help="ues.json Multi-UE 3D (Marco 8)")
+    ap.add_argument("--ue-log-csv-dir", type=Path, default=None, help="Diretório para salvar m8_tel_ue{i}.csv por UE")
     ap.add_argument("--isl-delays-out", type=Path, default=None, help="JSON atualizado a 10 Hz com delays 3D reais dos ISLs")
     ap.add_argument("--min-elev-deg", type=float, default=None, help="Sobrescreve min_elev_deg da topology.json")
     ap.add_argument("--log-csv", type=Path, default=None, help="Arquivo CSV opcional para salvar telemetria")
