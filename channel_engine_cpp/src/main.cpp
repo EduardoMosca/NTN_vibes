@@ -826,7 +826,7 @@ int main(int argc, char** argv) {
                             std::chrono::duration<double>(static_cast<double>(paced_samples) / cfg.srate_hz));
                         auto now = Clock::now();
                         if (tp > now) std::this_thread::sleep_until(tp);
-                        else if (now - tp > std::chrono::milliseconds(500)) { pace_origin = now; paced_samples = 0; }
+                        else if (now - tp > std::chrono::milliseconds(2000)) { pace_origin = now; paced_samples = 0; }
                     }
 
                     dl_stats.samples.fetch_add(n, std::memory_order_relaxed);
@@ -991,7 +991,9 @@ int main(int argc, char** argv) {
                         ul_stats.blocks.fetch_add(1, std::memory_order_relaxed);
                         ul_stats.total_loop_us.fetch_add(us, std::memory_order_relaxed);
                         update_max(ul_stats.max_loop_us, us);
-                        ul_stats.slip.store(dsp.sample_slip(), std::memory_order_relaxed);
+                    }
+                    if (dsp.sample_slip() > 0) {
+                        ul_stats.slip.fetch_add(dsp.sample_slip(), std::memory_order_relaxed);
                     }
                 }
                 zmq_close(rep);

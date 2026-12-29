@@ -50,7 +50,7 @@ T_START_S="${T_START_S:-35}"
 SNR_ZENITH_DB="${SNR_ZENITH_DB:-14.5}"
 NTN_PROFILE="${NTN_PROFILE:-rural}"
 TDL_PROFILE="${TDL_PROFILE:-ntn-tdl-d}"
-TA_MARGIN_US="${TA_MARGIN_US:-3.0}"
+TA_MARGIN_US="${TA_MARGIN_US:-1.5}"
 BASE_ISL_MS="${BASE_ISL_MS:-10.0}"
 AMP_ISL_MS="${AMP_ISL_MS:-4.0}"
 
@@ -477,7 +477,7 @@ PY
     python3 /workspace/ran/sib19_updater.py \
       --telemetry ipc://${IPC_DIR}/orbital_telemetry.ipc \
       --ws-url ws://10.99.0.11:8001 --ws2-url ws://10.99.0.12:8001 --ws3-url ws://10.99.0.13:8001 \
-      --satellite-idx 0 --period-s 5.0 > ${SIB_LOG} 2>&1
+      --satellite-idx 0 --period-s 3.0 > ${SIB_LOG} 2>&1
   "
 
   LIVE_DOPPLER_DL="$(python3 -c "
@@ -749,7 +749,7 @@ podman logs --since "${RUN_START_ISO}" open5gs_5gc 2>&1 | grep -E "gNB|Number of
 python3 "${PROJECT_ROOT}/ran/sib19_updater.py" \
   --telemetry "ipc://${IPC_DIR}/orbital_telemetry.ipc" \
   --ws-url "ws://10.99.0.11:8001" --ws2-url "ws://10.99.0.12:8001" --ws3-url "ws://10.99.0.13:8001" \
-  --satellite-idx 0 --period-s 5.0 > "${SIB_LOG}" 2>&1 &
+  --satellite-idx 0 --period-s 3.0 > "${SIB_LOG}" 2>&1 &
 SIB_PID=$!
 
 LIVE_DOPPLER_DL="$(python3 -c "
