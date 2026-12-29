@@ -27,7 +27,7 @@ OPEN5GS_IMAGE="${NTN_OPEN5GS_IMAGE:-ntn-open5gs:latest}"
 RAN_IMAGE="${NTN_RAN_IMAGE:-ntn-ran:latest}"
 NS3_IMAGE="${NTN_NS3_IMAGE:-ntn-ns3:latest}"
 CHANNEL_IMAGE="${NTN_CHANNEL_IMAGE:-ntn-channel:latest}"
-DOCKER_BUILD_NET="${DOCKER_BUILD_NET:-host}"
+DOCKER_BUILD_NET="${DOCKER_BUILD_NET:-default}"
 
 BASE_ISL_MS="${BASE_ISL_MS:-10.0}"
 AMP_ISL_MS="${AMP_ISL_MS:-0.0}"
@@ -120,27 +120,27 @@ build_images() {
 
   ensure_image_from_tar_or_build \
     "${CHANNEL_IMAGE}" "" "" \
-    "DOCKER_BUILDKIT=0 docker build --network='${DOCKER_BUILD_NET}' -t '${CHANNEL_IMAGE}' -f '${PROJECT_ROOT}/docker/Dockerfile.channel' '${PROJECT_ROOT}/docker'"
+    "docker build --network='${DOCKER_BUILD_NET}' -t '${CHANNEL_IMAGE}' -f '${PROJECT_ROOT}/docker/Dockerfile.channel' '${PROJECT_ROOT}/docker'"
 
   ensure_image_from_tar_or_build \
     "${NS3_IMAGE}" "localhost/ntn5g-ns3-ubuntu24:latest" "${PROJECT_ROOT}/build/ntn5g-ns3-ubuntu24.tar" \
-    "DOCKER_BUILDKIT=0 docker build --network='${DOCKER_BUILD_NET}' -t '${NS3_IMAGE}' -f '${PROJECT_ROOT}/orbital_hypatia_ns3/Dockerfile.ns3' '${PROJECT_ROOT}/orbital_hypatia_ns3'"
+    "docker build --network='${DOCKER_BUILD_NET}' -t '${NS3_IMAGE}' -f '${PROJECT_ROOT}/orbital_hypatia_ns3/Dockerfile.ns3' '${PROJECT_ROOT}/orbital_hypatia_ns3'"
 
   # Garante que ntn-ns3 tenha suporte a --tap-sat3 (rebuild incremental se vier de tar antigo)
   if ! docker run --rm "${NS3_IMAGE}" --help 2>&1 | grep -q "tap-sat3"; then
     echo "  [BUILD] Atualizando ${NS3_IMAGE} com --tap-sat3..."
-    DOCKER_BUILDKIT=0 docker build --network="${DOCKER_BUILD_NET}" -t "${NS3_IMAGE}" \
+    docker build --network="${DOCKER_BUILD_NET}" -t "${NS3_IMAGE}" \
       -f "${PROJECT_ROOT}/orbital_hypatia_ns3/Dockerfile.ns3" \
       "${PROJECT_ROOT}/orbital_hypatia_ns3"
   fi
 
   ensure_image_from_tar_or_build \
     "${RAN_IMAGE}" "localhost/ntn5g-ran-ubuntu24:latest" "${PROJECT_ROOT}/build/ntn5g-ran-ubuntu24.tar" \
-    "DOCKER_BUILDKIT=0 docker build --network='${DOCKER_BUILD_NET}' -t '${RAN_IMAGE}' -f '${PROJECT_ROOT}/ran/Dockerfile.ubuntu24' '${PROJECT_ROOT}/ran'"
+    "docker build --network='${DOCKER_BUILD_NET}' -t '${RAN_IMAGE}' -f '${PROJECT_ROOT}/ran/Dockerfile.ubuntu24' '${PROJECT_ROOT}/ran'"
 
   ensure_image_from_tar_or_build \
     "${OPEN5GS_IMAGE}" "localhost/ntn5g-open5gs:latest" "" \
-    "DOCKER_BUILDKIT=0 docker build --network='${DOCKER_BUILD_NET}' -t '${OPEN5GS_IMAGE}' --target open5gs --build-arg OS_VERSION=22.04 --build-arg OPEN5GS_VERSION=v2.8.0 '${PROJECT_ROOT}/ocudu/docker/open5gs'"
+    "docker build --network='${DOCKER_BUILD_NET}' -t '${OPEN5GS_IMAGE}' --target open5gs --build-arg OS_VERSION=22.04 --build-arg OPEN5GS_VERSION=v2.8.0 '${PROJECT_ROOT}/ocudu/docker/open5gs'"
 
   echo "=== [Docker] Imagens ntn-* prontas ==="
   docker images --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}" | grep -E "^REPOSITORY|^ntn-" || true
