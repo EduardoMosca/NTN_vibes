@@ -33,6 +33,8 @@ BASE_ISL_MS="${BASE_ISL_MS:-10.0}"
 AMP_ISL_MS="${AMP_ISL_MS:-0.0}"
 NS3_DURATION_S="${NS3_DURATION_S:-260}"
 ISL_STATE="${IPC_DIR}/isl_state.json"
+TOPOLOGY_JSON="${TOPOLOGY_JSON:-}"
+ISL_DELAYS_JSON="${ISL_DELAYS_JSON:-}"
 
 # Pinning opcional de CPU e RTPRIO (vazios/desabilitados por padrão)
 NTN_ENABLE_RTPRIO="${NTN_ENABLE_RTPRIO:-0}"
@@ -122,15 +124,21 @@ build_images() {
     "${CHANNEL_IMAGE}" "" "" \
     "docker build --network='${DOCKER_BUILD_NET}' -t '${CHANNEL_IMAGE}' -f '${PROJECT_ROOT}/docker/Dockerfile.channel' '${PROJECT_ROOT}/docker'"
 
+  # Garante python3-sgp4 em ntn-channel (Marco 7 TLE/SGP4)
+  if ! docker run --rm "${CHANNEL_IMAGE}" python3 -c "import sgp4" >/dev/null 2>&1; then
+    echo "  [BUILD] Atualizando ${CHANNEL_IMAGE} com python3-sgp4..."
+    docker build --network="${DOCKER_BUILD_NET}" -t "${CHANNEL_IMAGE}" -f "${PROJECT_ROOT}/docker/Dockerfile.channel" "${PROJECT_ROOT}/docker"
+  fi
+
   ensure_image_from_tar_or_build \
     "${NS3_IMAGE}" "localhost/ntn5g-ns3-ubuntu24:latest" "${PROJECT_ROOT}/build/ntn5g-ns3-ubuntu24.tar" \
     "docker build --network='${DOCKER_BUILD_NET}' -t '${NS3_IMAGE}' -f '${PROJECT_ROOT}/orbital_hypatia_ns3/Dockerfile.ns3' '${PROJECT_ROOT}/orbital_hypatia_ns3'"
 
-  # Garante que ntn-ns3 tenha suporte a --tap-sat3 (rebuild incremental se vier de tar antigo)
-  if ! docker run --rm "${NS3_IMAGE}" --help 2>&1 | grep -q "tap-sat3"; then
-    echo "  [BUILD] Atualizando ${NS3_IMAGE} com --tap-sat3..."
+  # Garante que ntn-ns3 tenha suporte a --topology (Marco 7 N-sat ISL graph) via rebuild incremental (~5 s)
+  if ! docker run --rm "${NS3_IMAGE}" --help 2>&1 | grep -q -- "--topology"; then
+    echo "  [BUILD] Atualizando ${NS3_IMAGE} incrementalmente com --topology / --isl-delays-file..."
     docker build --network="${DOCKER_BUILD_NET}" -t "${NS3_IMAGE}" \
-      -f "${PROJECT_ROOT}/orbital_hypatia_ns3/Dockerfile.ns3" \
+      -f "${PROJECT_ROOT}/docker/Dockerfile.ns3.incremental" \
       "${PROJECT_ROOT}/orbital_hypatia_ns3"
   fi
 
@@ -169,12 +177,14 @@ build_ran() {
 cleanup_docker_net() {
   check_docker
   echo "=== [Docker] Removendo exclusivamente containers e redes ntn-* ==="
-  local max_sats="${NUM_SATS}"
-  if [[ "${max_sats}" -lt 3 ]]; then max_sats=3; fi
   local ctrs=(ntn-oaiue ntn-channel ntn-ns3 ntn-open5gs)
-  for i in $(seq 1 "${max_sats}"); do
-    ctrs+=("ntn-sat${i}")
-  done
+  local sat_ctrs
+  sat_ctrs="$(docker ps -a --format '{{.Names}}' | grep -E '^ntn-sat[0-9]+$' || true)"
+  if [[ -n "${sat_ctrs}" ]]; then
+    while IFS= read -r sc; do
+      [[ -n "${sc}" ]] && ctrs+=("${sc}")
+    done <<< "${sat_ctrs}"
+  fi
   for c in "${ctrs[@]}"; do
     if docker container inspect "${c}" >/dev/null 2>&1; then
       docker rm -f "${c}" >/dev/null 2>&1 || true
@@ -245,9 +255,33 @@ start_ns3() {
   local cpu_arg
   cpu_arg="$(cpu_flag_for "${NTN_NS3_CPUS}")"
 
-  local tap_args=(--tap-sat=tap-sat-1 --tap-gw=tap-gw-1)
-  if [[ "${NUM_SATS}" -ge 2 ]]; then tap_args+=(--tap-sat2=tap-sat-2); fi
-  if [[ "${NUM_SATS}" -ge 3 ]]; then tap_args+=(--tap-sat3=tap-sat-3); fi
+  local ns3_args=()
+  local extra_vols=()
+  if [[ -n "${TOPOLOGY_JSON}" ]]; then
+    if ! docker run --rm "${NS3_IMAGE}" --help 2>&1 | grep -q -- "--topology"; then
+      echo "  [BUILD] Atualizando ${NS3_IMAGE} incrementalmente com --topology..."
+      docker build --network="${DOCKER_BUILD_NET}" -t "${NS3_IMAGE}" \
+        -f "${PROJECT_ROOT}/docker/Dockerfile.ns3.incremental" \
+        "${PROJECT_ROOT}/orbital_hypatia_ns3"
+    fi
+    local abs_topo ctr_topo
+    abs_topo="$(python3 -c "import os, sys; print(os.path.abspath(sys.argv[1]))" "${TOPOLOGY_JSON}")"
+    if [[ "${abs_topo}" == "${PROJECT_ROOT}"/* ]]; then
+      ctr_topo="/workspace/${abs_topo#"${PROJECT_ROOT}/"}"
+      extra_vols+=(-v "${PROJECT_ROOT}:/workspace:ro")
+    else
+      ctr_topo="${abs_topo}"
+    fi
+    ns3_args+=(--topology="${ctr_topo}" --tap-gw=tap-gw-1)
+    if [[ -n "${ISL_DELAYS_JSON}" ]]; then
+      ns3_args+=(--isl-delays-file="${ISL_DELAYS_JSON}")
+    fi
+  else
+    ns3_args+=(--tap-sat=tap-sat-1 --tap-gw=tap-gw-1)
+    if [[ "${NUM_SATS}" -ge 2 ]]; then ns3_args+=(--tap-sat2=tap-sat-2); fi
+    if [[ "${NUM_SATS}" -ge 3 ]]; then ns3_args+=(--tap-sat3=tap-sat-3); fi
+    ns3_args+=(--base-isl-ms="${BASE_ISL_MS}" --amp-isl-ms="${AMP_ISL_MS}" --period-s=60)
+  fi
 
   # shellcheck disable=SC2086
   docker run -d --name ntn-ns3 \
@@ -261,11 +295,11 @@ start_ns3() {
     -e NUM_SATS="${NUM_SATS}" \
     -e UNDERLAY_PREFIX="${UNDERLAY_PREFIX}" \
     -v "${IPC_DIR}:${IPC_DIR}" \
+    "${extra_vols[@]}" \
     -v "${PROJECT_ROOT}/docker/ns3_entrypoint.sh:/usr/local/bin/ns3_entrypoint.sh:ro" \
     --entrypoint /usr/local/bin/ns3_entrypoint.sh \
     "${NS3_IMAGE}" \
-    "${tap_args[@]}" \
-    --base-isl-ms="${BASE_ISL_MS}" --amp-isl-ms="${AMP_ISL_MS}" --period-s=60 \
+    "${ns3_args[@]}" \
     --duration-s="${NS3_DURATION_S}" --state-file="${ISL_STATE}" >/dev/null
 
   echo "Aguardando ntn-ns3 TapBridge (${NUM_SATS} satélites)..."
@@ -324,8 +358,12 @@ start_standby_sats() {
 
 setup_up() {
   check_docker
-  if [[ "${NUM_SATS}" -lt 1 || "${NUM_SATS}" -gt 3 ]]; then
-    echo "ERRO: NUM_SATS=${NUM_SATS} fora do intervalo suportado pelo ns-3 (1..3)." >&2
+  if [[ "${NUM_SATS}" -lt 1 || "${NUM_SATS}" -gt 24 ]]; then
+    echo "ERRO: NUM_SATS=${NUM_SATS} fora do intervalo suportado (1..24)." >&2
+    exit 2
+  fi
+  if [[ "${NUM_SATS}" -gt 3 && -z "${TOPOLOGY_JSON}" ]]; then
+    echo "ERRO: para NUM_SATS > 3 defina TOPOLOGY_JSON=/caminho/topology.json." >&2
     exit 2
   fi
   for img in "${OPEN5GS_IMAGE}" "${NS3_IMAGE}" "${RAN_IMAGE}"; do

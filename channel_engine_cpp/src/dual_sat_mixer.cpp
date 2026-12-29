@@ -199,4 +199,150 @@ void mix_tri_sat_dl(const Cf32* sat1,
     }
 }
 
+std::vector<float> compute_safe_nsat_dl_weights(const std::vector<SatTelemetry>& sats,
+                                                double min_elev_deg) {
+    const std::size_t n = sats.size();
+    std::vector<float> w(n, 0.0f);
+    if (n == 0) {
+        return w;
+    }
+    double min_f = 1e9;
+    bool any_vis = false;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (sats[i].visible && sats[i].elev_deg >= min_elev_deg) {
+            min_f = std::min(min_f, sats[i].fspl_dl_db);
+            any_vis = true;
+        }
+    }
+    if (!any_vis) {
+        return w;
+    }
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (sats[i].visible && sats[i].elev_deg >= min_elev_deg) {
+            const double amp = std::pow(10.0, -(sats[i].fspl_dl_db - min_f) / 20.0);
+            w[i] = static_cast<float>(amp);
+            sum += amp;
+        }
+    }
+    if (sum > 1.0) {
+        const float inv = static_cast<float>(1.0 / sum);
+        for (float& x : w) x *= inv;
+    }
+    return w;
+}
+
+std::vector<float> compute_nsat_ho_weights(int n_sats,
+                                           const std::vector<int>& ho_chain_0idx,
+                                           int stage,
+                                           double stage_elapsed_s,
+                                           double ramp_s,
+                                           float high_w,
+                                           float low_w) {
+    std::vector<float> w(static_cast<std::size_t>(std::max(n_sats, 0)), 0.0f);
+    if (n_sats <= 0) {
+        return w;
+    }
+    if (ho_chain_0idx.empty()) {
+        w[0] = 1.0f;
+        return w;
+    }
+    float hi = std::max(0.0f, high_w);
+    float lo = std::max(0.0f, low_w);
+    if (hi + lo > 1.0f) {
+        const float inv = 1.0f / (hi + lo);
+        hi *= inv;
+        lo *= inv;
+    }
+    auto safe_add = [&](int idx, float val) {
+        if (idx >= 0 && idx < n_sats) {
+            w[static_cast<std::size_t>(idx)] += val;
+        }
+    };
+    if (ho_chain_0idx.size() == 1) {
+        safe_add(ho_chain_0idx[0], 1.0f);
+        return w;
+    }
+
+    auto interp_alpha = [&](double t_s) -> double {
+        if (t_s <= 0.0) return 0.0;
+        if (ramp_s <= 0.0 || t_s >= ramp_s) return 1.0;
+        constexpr double kPi = 3.14159265358979323846;
+        return 0.5 * (1.0 - std::cos(kPi * (t_s / ramp_s)));
+    };
+
+    const int max_stage = static_cast<int>(ho_chain_0idx.size()) - 1;
+    if (stage <= 0) {
+        safe_add(ho_chain_0idx[0], hi);
+        safe_add(ho_chain_0idx[1], lo);
+    } else {
+        const int st = std::min(stage, max_stage);
+        const double a = interp_alpha(stage_elapsed_s);
+        const int prev_s = ho_chain_0idx[static_cast<std::size_t>(st - 1)];
+        const int curr_s = ho_chain_0idx[static_cast<std::size_t>(st)];
+        if (st < max_stage) {
+            // Ex.: (0.85, 0.15, 0.00) -> (0.00, 0.85, 0.15)
+            const int next_s = ho_chain_0idx[static_cast<std::size_t>(st + 1)];
+            safe_add(prev_s, static_cast<float>((1.0 - a) * hi));
+            safe_add(curr_s, static_cast<float>((1.0 - a) * lo + a * hi));
+            safe_add(next_s, static_cast<float>(a * lo));
+        } else {
+            // Último salto: (0.85, 0.15) -> (0.15, 0.85)
+            safe_add(prev_s, static_cast<float>((1.0 - a) * hi + a * lo));
+            safe_add(curr_s, static_cast<float>((1.0 - a) * lo + a * hi));
+        }
+    }
+
+    float sum = 0.0f;
+    for (float x : w) sum += x;
+    if (sum > 1.0f) {
+        const float inv = 1.0f / sum;
+        for (float& x : w) x *= inv;
+    }
+    return w;
+}
+
+void mix_nsat_dl(const std::vector<const Cf32*>& sat_bufs,
+                 const std::vector<float>& weights,
+                 Cf32* out,
+                 std::size_t count) {
+    const std::size_t n = std::min(sat_bufs.size(), weights.size());
+    std::vector<std::pair<const Cf32*, float>> active;
+    active.reserve(n);
+    float sum = 0.0f;
+    for (std::size_t s = 0; s < n; ++s) {
+        if (sat_bufs[s] != nullptr && weights[s] > 0.0f) {
+            active.emplace_back(sat_bufs[s], weights[s]);
+            sum += weights[s];
+        }
+    }
+    if (active.empty()) {
+        std::fill_n(out, count, Cf32{0.0f, 0.0f});
+        return;
+    }
+    if (sum > 1.0f) {
+        const float inv = 1.0f / sum;
+        for (auto& kv : active) kv.second *= inv;
+    }
+    if (active.size() == 1) {
+        const Cf32* p0 = active[0].first;
+        const float w0 = active[0].second;
+        for (std::size_t i = 0; i < count; ++i) out[i] = w0 * p0[i];
+    } else if (active.size() == 2) {
+        const Cf32* p0 = active[0].first;
+        const Cf32* p1 = active[1].first;
+        const float w0 = active[0].second;
+        const float w1 = active[1].second;
+        for (std::size_t i = 0; i < count; ++i) out[i] = w0 * p0[i] + w1 * p1[i];
+    } else {
+        for (std::size_t i = 0; i < count; ++i) {
+            Cf32 acc{0.0f, 0.0f};
+            for (const auto& kv : active) {
+                acc += kv.second * kv.first[i];
+            }
+            out[i] = acc;
+        }
+    }
+}
+
 } // namespace ntn

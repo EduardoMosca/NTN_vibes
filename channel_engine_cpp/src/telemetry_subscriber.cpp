@@ -37,6 +37,31 @@ bool extract_number(std::string_view json, std::string_view key, double& out) {
     return true;
 }
 
+bool extract_bool(std::string_view json, std::string_view key, bool& out) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    std::size_t pos = json.find(needle);
+    if (pos == std::string_view::npos) {
+        return false;
+    }
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string_view::npos) {
+        return false;
+    }
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
+        ++pos;
+    }
+    if (json.substr(pos, 4) == "true") {
+        out = true;
+        return true;
+    }
+    if (json.substr(pos, 5) == "false") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
 /// Encontra a chave '}' correspondente a uma '{' respeitando objetos aninhados (ex.: ephemeris_ecef).
 std::size_t find_matching_brace(std::string_view json, std::size_t open_pos) {
     if (open_pos >= json.size() || json[open_pos] != '{') {
@@ -106,10 +131,51 @@ std::string_view extract_array_object(std::string_view json, std::size_t arr_sta
 
 bool parse_telemetry_json(std::string_view json, TelemetrySample& sample) {
     double v = 0.0;
-    if (!extract_number(json, "one_way_delay_us", v)) {
+    sample.sats.clear();
+
+    // Parseia array genérico `sats[]` (Marco 7) quando presente.
+    const std::size_t s_pos = json.find("\"sats\"");
+    if (s_pos != std::string_view::npos) {
+        const std::size_t arr_start = json.find('[', s_pos);
+        if (arr_start != std::string_view::npos) {
+            for (std::size_t idx = 0;; ++idx) {
+                const std::string_view obj = extract_array_object(json, arr_start, idx);
+                if (obj.empty()) break;
+                SatTelemetry st;
+                st.index = static_cast<int>(idx + 1);
+                if (extract_number(obj, "index", v)) st.index = static_cast<int>(v);
+                if (extract_number(obj, "pci", v)) st.pci = static_cast<int>(v);
+                if (extract_number(obj, "elev_deg", v)) st.elev_deg = v;
+                if (extract_number(obj, "range_km", v)) st.range_km = v;
+                if (extract_number(obj, "delay_us", v)) st.delay_us = v;
+                if (extract_number(obj, "doppler_dl_hz", v)) st.doppler_dl_hz = v;
+                if (extract_number(obj, "doppler_ul_hz", v)) st.doppler_ul_hz = v;
+                if (extract_number(obj, "fspl_dl_db", v)) st.fspl_dl_db = v;
+                bool vis = false;
+                if (extract_bool(obj, "visible", vis)) {
+                    st.visible = vis;
+                } else {
+                    st.visible = (st.elev_deg >= 10.0);
+                }
+                sample.sats.push_back(st);
+            }
+        }
+    }
+
+    const bool has_legacy_delay = extract_number(json, "one_way_delay_us", v);
+    if (!has_legacy_delay && sample.sats.empty()) {
         return false;
     }
-    sample.one_way_delay_us = v;
+    if (has_legacy_delay) {
+        sample.one_way_delay_us = v;
+    } else if (!sample.sats.empty()) {
+        sample.one_way_delay_us = sample.sats[0].delay_us;
+        sample.elevation_deg = sample.sats[0].elev_deg;
+        sample.slant_range_m = sample.sats[0].range_km * 1000.0;
+        sample.doppler_dl_hz = sample.sats[0].doppler_dl_hz;
+        sample.doppler_ul_hz = sample.sats[0].doppler_ul_hz;
+        sample.fspl_dl_db = sample.sats[0].fspl_dl_db;
+    }
     if (extract_number(json, "seq", v)) sample.seq = static_cast<std::uint64_t>(v);
     if (extract_number(json, "epoch_ms", v)) sample.epoch_ms = static_cast<std::int64_t>(v);
     if (extract_number(json, "elevation_deg", v)) sample.elevation_deg = v;
@@ -148,6 +214,23 @@ bool parse_telemetry_json(std::string_view json, TelemetrySample& sample) {
                 if (extract_number(obj3, "doppler_shift_ul_hz", v)) sample.sat3_doppler_ul_hz = v;
                 if (extract_number(obj3, "fspl_dl_db", v)) sample.sat3_fspl_dl_db = v;
             }
+        }
+    }
+
+    // Se `sats[]` não veio mas os campos legados existem, espelha em `sats[]` para consumo uniforme.
+    if (sample.sats.empty() && has_legacy_delay) {
+        sample.sats.push_back({1, 1, sample.elevation_deg, sample.slant_range_m / 1000.0,
+                               sample.one_way_delay_us, sample.doppler_dl_hz, sample.doppler_ul_hz,
+                               sample.fspl_dl_db, sample.elevation_deg >= 10.0});
+        if (sample.has_sat2) {
+            sample.sats.push_back({2, 2, sample.sat2_elevation_deg, sample.sat2_slant_range_m / 1000.0,
+                                   sample.sat2_one_way_delay_us, sample.sat2_doppler_dl_hz, sample.sat2_doppler_ul_hz,
+                                   sample.sat2_fspl_dl_db, sample.sat2_elevation_deg >= 10.0});
+        }
+        if (sample.has_sat3) {
+            sample.sats.push_back({3, 3, sample.sat3_elevation_deg, sample.sat3_slant_range_m / 1000.0,
+                                   sample.sat3_one_way_delay_us, sample.sat3_doppler_dl_hz, sample.sat3_doppler_ul_hz,
+                                   sample.sat3_fspl_dl_db, sample.sat3_elevation_deg >= 10.0});
         }
     }
 

@@ -205,3 +205,74 @@ TEST(DualSatMixerTest, ConstellationThreeSatHandoverSequenceAndParity) {
     }
 #endif
 }
+
+TEST(DualSatMixerTest, N5ConstellationDynamicMaskingAndSatsArray) {
+    // Marco 7: 5 satélites (3 visíveis: 1,2,3 + 2 relays ISL fora de visada: 4,5)
+    const std::string json = R"({
+      "seq": 7, "epoch_ms": 1700000007000,
+      "sats": [
+        {"id": "LEO-SAT-01", "index": 1, "pci": 1, "elev_deg": 54.0, "range_km": 710.0, "delay_us": 2368.3, "doppler_dl_hz": -28000.0, "doppler_ul_hz": -25500.0, "fspl_dl_db": 156.2, "visible": true},
+        {"id": "LEO-SAT-02", "index": 2, "pci": 2, "elev_deg": 62.0, "range_km": 670.0, "delay_us": 2234.9, "doppler_dl_hz": -22600.0, "doppler_ul_hz": -20600.0, "fspl_dl_db": 155.7, "visible": true},
+        {"id": "LEO-SAT-03", "index": 3, "pci": 3, "elev_deg": 70.0, "range_km": 635.0, "delay_us": 2118.1, "doppler_dl_hz": -16200.0, "doppler_ul_hz": -14800.0, "fspl_dl_db": 155.2, "visible": true},
+        {"id": "LEO-SAT-04", "index": 4, "pci": 4, "elev_deg": -72.5, "range_km": 11500.0, "delay_us": 38360.0, "doppler_dl_hz": 5000.0, "doppler_ul_hz": 4500.0, "fspl_dl_db": 180.4, "visible": false},
+        {"id": "LEO-SAT-05", "index": 5, "pci": 5, "elev_deg": -61.0, "range_km": 10900.0, "delay_us": 36358.0, "doppler_dl_hz": 4200.0, "doppler_ul_hz": 3900.0, "fspl_dl_db": 179.9, "visible": false}
+      ]
+    })";
+    ntn::TelemetrySample tel;
+    ASSERT_TRUE(ntn::parse_telemetry_json(json, tel));
+    ASSERT_EQ(tel.sats.size(), 5u);
+    EXPECT_TRUE(tel.sats[0].visible);
+    EXPECT_TRUE(tel.sats[1].visible);
+    EXPECT_TRUE(tel.sats[2].visible);
+    EXPECT_FALSE(tel.sats[3].visible);
+    EXPECT_FALSE(tel.sats[4].visible);
+    EXPECT_NEAR(tel.sats[2].range_km, 635.0, 1e-3);
+    EXPECT_NEAR(tel.sats[3].elev_deg, -72.5, 1e-3);
+
+    // Pesos automáticos devem zerar estritamente os relays fora de visada e respeitar soma <= 1.0.
+    const auto w_auto = ntn::compute_safe_nsat_dl_weights(tel.sats, 10.0);
+    ASSERT_EQ(w_auto.size(), 5u);
+    EXPECT_GT(w_auto[0], 0.0f);
+    EXPECT_GT(w_auto[1], 0.0f);
+    EXPECT_GT(w_auto[2], 0.0f);
+    EXPECT_FLOAT_EQ(w_auto[3], 0.0f);
+    EXPECT_FLOAT_EQ(w_auto[4], 0.0f);
+    EXPECT_LE(w_auto[0] + w_auto[1] + w_auto[2] + w_auto[3] + w_auto[4], 1.0f + 1e-6f);
+
+    // Cadeia HO [0,1,2] mantém relays [3,4] em zero em todos os estágios.
+    const std::vector<int> chain = {0, 1, 2};
+    const auto s0 = ntn::compute_nsat_ho_weights(5, chain, 0, 0.0, 0.25);
+    const auto s1 = ntn::compute_nsat_ho_weights(5, chain, 1, 0.30, 0.25);
+    const auto s2 = ntn::compute_nsat_ho_weights(5, chain, 2, 0.30, 0.25);
+    EXPECT_NEAR(s0[0], 0.85f, 1e-5f);
+    EXPECT_NEAR(s0[1], 0.15f, 1e-5f);
+    EXPECT_FLOAT_EQ(s0[2], 0.0f);
+    EXPECT_FLOAT_EQ(s0[3], 0.0f);
+    EXPECT_FLOAT_EQ(s0[4], 0.0f);
+    EXPECT_FLOAT_EQ(s1[0], 0.0f);
+    EXPECT_NEAR(s1[1], 0.85f, 1e-5f);
+    EXPECT_NEAR(s1[2], 0.15f, 1e-5f);
+    EXPECT_FLOAT_EQ(s1[3], 0.0f);
+    EXPECT_FLOAT_EQ(s1[4], 0.0f);
+    EXPECT_FLOAT_EQ(s2[0], 0.0f);
+    EXPECT_NEAR(s2[1], 0.15f, 1e-5f);
+    EXPECT_NEAR(s2[2], 0.85f, 1e-5f);
+    EXPECT_FLOAT_EQ(s2[3], 0.0f);
+    EXPECT_FLOAT_EQ(s2[4], 0.0f);
+
+    // Mixer N-sat ignora completamente buffers dos relays (mesmo com NaN) quando peso == 0.
+    constexpr std::size_t kN = 128;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<ntn::Cf32> b0(kN, {0.2f, -0.1f});
+    std::vector<ntn::Cf32> b1(kN, {-0.3f, 0.4f});
+    std::vector<ntn::Cf32> b2(kN, {0.5f, 0.2f});
+    std::vector<ntn::Cf32> bad(kN, {qnan, qnan});
+    std::vector<ntn::Cf32> out(kN);
+    std::vector<const ntn::Cf32*> ptrs = {b0.data(), b1.data(), b2.data(), bad.data(), bad.data()};
+    ntn::mix_nsat_dl(ptrs, s2, out.data(), kN);
+    for (const auto& v : out) {
+        ASSERT_TRUE(std::isfinite(v.real()) && std::isfinite(v.imag()));
+        EXPECT_NEAR(v.real(), 0.15f * (-0.3f) + 0.85f * 0.5f, 1e-6f);
+        EXPECT_NEAR(v.imag(), 0.15f * 0.4f + 0.85f * 0.2f, 1e-6f);
+    }
+}

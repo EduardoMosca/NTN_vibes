@@ -6,6 +6,9 @@
 /ns-3*/
 /orbital_hypatia_ns3/ns-3*/
 
+# Constelações e configs geradas dinamicamente (Marco 7)
+/configs/generated/
+
 # Diretórios e artefatos de build
 /build/
 **/build/

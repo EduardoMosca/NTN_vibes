@@ -1,9 +1,11 @@
 #pragma once
 
 #include "i_transport.hpp"
+#include "telemetry_subscriber.hpp"
 
 #include <cstddef>
 #include <utility>
+#include <vector>
 
 namespace ntn {
 
@@ -67,5 +69,23 @@ void mix_tri_sat_dl(const Cf32* sat1,
                     Cf32* out,
                     std::size_t count,
                     const TriSatWeights& weights);
+
+/// Funções genéricas N-satélite (Marco 7): mascaram estritamente satélites com `!visible` (peso 0.0)
+/// e preservam a invariante `sum(weights) <= 1.0` para proteção contra saturação de FFT.
+std::vector<float> compute_safe_nsat_dl_weights(const std::vector<SatTelemetry>& sats,
+                                                double min_elev_deg = 10.0);
+
+std::vector<float> compute_nsat_ho_weights(int n_sats,
+                                           const std::vector<int>& ho_chain_0idx,
+                                           int stage,
+                                           double stage_elapsed_s,
+                                           double ramp_s,
+                                           float high_w = 0.85f,
+                                           float low_w = 0.15f);
+
+void mix_nsat_dl(const std::vector<const Cf32*>& sat_bufs,
+                 const std::vector<float>& weights,
+                 Cf32* out,
+                 std::size_t count);
 
 } // namespace ntn

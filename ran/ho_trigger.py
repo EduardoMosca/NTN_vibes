@@ -295,6 +295,23 @@ async def execute_one_hop(
 
 
 async def run(args: argparse.Namespace) -> int:
+    if args.ho_plan:
+        plan_path = Path(args.ho_plan)
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        if not args.chain:
+            args.chain = str(plan.get("chain", ""))
+        if not args.ws_urls:
+            args.ws_urls = str(plan.get("ws_urls", ""))
+        if not args.gnb_logs:
+            args.gnb_logs = str(plan.get("gnb_logs", ""))
+        if not args.trigger_files:
+            args.trigger_files = str(plan.get("trigger_files", ""))
+        if not args.hop_delays:
+            args.hop_delays = str(plan.get("hop_delays", ""))
+        if not args.chain:
+            print(f"[HO-TRIGGER] ho_plan {plan_path} não possui saltos de handover.", flush=True)
+            return 0
+
     if args.chain:
         hops = parse_chain(args.chain)
         ws_map = parse_kv_map(args.ws_urls)
@@ -383,6 +400,7 @@ def main() -> int:
     ap.add_argument("--gnb-logs", default="", help="Mapa PCI=log_path")
     ap.add_argument("--trigger-files", default="", help="Lista de trigger files separados por vírgula")
     ap.add_argument("--hop-delays", default="", help="Lista de delays por salto em segundos separados por vírgula")
+    ap.add_argument("--ho-plan", default="", help="ho_plan.json gerado por ran/constellation_gen.py (Marco 7)")
     args = ap.parse_args()
     return asyncio.run(run(args))
 

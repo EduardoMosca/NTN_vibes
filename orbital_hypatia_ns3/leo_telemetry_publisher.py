@@ -204,6 +204,257 @@ def load_trace_csv(path: Path) -> list[dict]:
     return rows
 
 
+def run_topology_mode(args: argparse.Namespace) -> int:
+    """Modo Marco 7: propaga N satélites a partir de topology.json (Walker ou TLE/SGP4)."""
+    ran_dir = Path(__file__).resolve().parent.parent / "ran"
+    if str(ran_dir) not in sys.path:
+        sys.path.insert(0, str(ran_dir))
+    import constellation_gen as cg  # type: ignore
+
+    topo_path: Path = args.topology
+    if not topo_path.exists():
+        print(f"ERRO: topology.json não encontrado: {topo_path}", file=sys.stderr)
+        return 2
+    topo = json.loads(topo_path.read_text(encoding="utf-8"))
+    sats_cfg = topo.get("satellites", [])
+    if not sats_cfg:
+        print("ERRO: topology.json sem satélites.", file=sys.stderr)
+        return 2
+
+    ue_lla = topo.get("ue_position_lla", {})
+    ue_lat = float(ue_lla.get("latitude_deg", args.ue_lat))
+    ue_lon = float(ue_lla.get("longitude_deg", args.ue_lon))
+    ue_alt = float(ue_lla.get("altitude_m", args.ue_alt))
+    ue_ecef = lla_to_ecef(ue_lat, ue_lon, ue_alt)
+    ue_up = ecef_up_vector(ue_lat, ue_lon)
+    min_elev_deg = float(args.min_elev_deg if args.min_elev_deg is not None else topo.get("min_elev_deg", 10.0))
+    isl_links = topo.get("isl_links", [])
+    feeder_cfg = topo.get("feeder_link", {})
+    feeder_sat_idx = int(feeder_cfg.get("sat_index", sats_cfg[-1]["index"]))
+    topo_epoch_str = str(topo.get("epoch_utc", "")).replace("Z", "+00:00")
+    base_epoch = (
+        dt.datetime.fromisoformat(topo_epoch_str).astimezone(dt.timezone.utc)
+        if topo_epoch_str
+        else dt.datetime.now(dt.timezone.utc)
+    )
+
+    ctx = zmq.Context()
+    pub = ctx.socket(zmq.PUB)
+    pub.setsockopt(zmq.LINGER, 0)
+    pub.bind(args.endpoint)
+
+    csv_file = None
+    csv_writer = None
+    if args.log_csv:
+        args.log_csv.parent.mkdir(parents=True, exist_ok=True)
+        csv_file = args.log_csv.open("w", encoding="utf-8", newline="")
+        csv_writer = csv.writer(csv_file)
+        header = [
+            "seq", "epoch_ms", "t_pass_s", "elevation_deg", "slant_range_m",
+            "one_way_delay_us", "doppler_dl_hz", "doppler_ul_hz", "fspl_dl_db", "isl_delay_ms",
+        ]
+        for s_cfg in sats_cfg:
+            i = int(s_cfg["index"])
+            header.extend([f"sat{i}_elev_deg", f"sat{i}_range_m", f"sat{i}_doppler_dl_hz", f"sat{i}_visible"])
+        csv_writer.writerow(header)
+
+    print(
+        f"[TELEMETRY-M7] PUB bound on {args.endpoint} (topology={topo_path}, num_sats={len(sats_cfg)}, "
+        f"mode={topo.get('mode', '?')}, min_elev={min_elev_deg}deg, interval={args.interval_ms}ms)",
+        flush=True,
+    )
+
+    dt_s = args.interval_ms / 1000.0
+    t_wall0 = time.monotonic()
+    seq = 0
+    topic = b"ntn.telemetry.v1"
+
+    try:
+        while running:
+            t_elapsed = time.monotonic() - t_wall0
+            if args.duration_s > 0 and t_elapsed > args.duration_s:
+                break
+
+            epoch_ms = int(time.time() * 1000)
+            ts_utc = dt.datetime.fromtimestamp(epoch_ms / 1000.0, tz=dt.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.%f"
+            )[:-3] + "Z"
+            ts_prop = base_epoch + dt.timedelta(seconds=t_elapsed)
+
+            pos_map: dict[int, np.ndarray] = {}
+            sats_out: list[dict] = []
+            neighbors_legacy: list[dict] = []
+            serving_legacy: dict | None = None
+
+            for s_cfg in sats_cfg:
+                idx = int(s_cfg["index"])
+                orb = s_cfg["orbit"]
+                if orb["type"] == "tle_sgp4":
+                    pos, vel = cg.propagate_tle_ecef(orb["line1"], orb["line2"], ts_prop)
+                else:
+                    pos, vel = propagate_walker_ecef_compat(t_elapsed, orb)
+                pos_map[idx] = pos
+                lm = cg.compute_link_metrics(pos, vel, ue_ecef, ue_up, DEFAULT_DL_FREQ_HZ, DEFAULT_UL_FREQ_HZ)
+                visible = bool(lm["elevation_deg"] >= min_elev_deg)
+                sat_entry = {
+                    "id": s_cfg["sat_id"],
+                    "index": idx,
+                    "pci": int(s_cfg["pci"]),
+                    "elev_deg": round(lm["elevation_deg"], 3),
+                    "range_km": round(lm["slant_range_m"] / 1000.0, 4),
+                    "delay_us": round(lm["one_way_delay_us"], 3),
+                    "doppler_dl_hz": round(lm["doppler_dl_hz"], 3),
+                    "doppler_ul_hz": round(lm["doppler_ul_hz"], 3),
+                    "fspl_dl_db": round(lm["fspl_dl_db"], 3),
+                    "pos_ecef": [round(float(pos[0]), 3), round(float(pos[1]), 3), round(float(pos[2]), 3)],
+                    "vel_ecef": [round(float(vel[0]), 3), round(float(vel[1]), 3), round(float(vel[2]), 3)],
+                    "visible": visible,
+                }
+                sats_out.append(sat_entry)
+
+                ep_dict = {
+                    "pos_x_m": sat_entry["pos_ecef"][0],
+                    "pos_y_m": sat_entry["pos_ecef"][1],
+                    "pos_z_m": sat_entry["pos_ecef"][2],
+                    "vel_x_mps": sat_entry["vel_ecef"][0],
+                    "vel_y_mps": sat_entry["vel_ecef"][1],
+                    "vel_z_mps": sat_entry["vel_ecef"][2],
+                }
+                if idx == 1:
+                    serving_legacy = {
+                        "sat_id": s_cfg["sat_id"],
+                        "norad_id": 99000 + idx,
+                        "gnb_ws_endpoint": s_cfg["ws_url"],
+                        "ephemeris_ecef": ep_dict,
+                        "link_metrics": {
+                            "slant_range_m": round(lm["slant_range_m"], 3),
+                            "elevation_deg": sat_entry["elev_deg"],
+                            "radial_velocity_mps": round(float(np.dot(vel, (pos - ue_ecef) / max(lm["slant_range_m"], 1.0))), 3),
+                            "one_way_delay_us": sat_entry["delay_us"],
+                            "doppler_shift_dl_hz": sat_entry["doppler_dl_hz"],
+                            "doppler_shift_ul_hz": sat_entry["doppler_ul_hz"],
+                            "fspl_dl_db": sat_entry["fspl_dl_db"],
+                            "atmospheric_loss_db": round(lm["atmospheric_loss_db"], 3),
+                            "channel_profile": "NTN-TDL-D",
+                        },
+                    }
+                else:
+                    neighbors_legacy.append(
+                        {
+                            "sat_id": s_cfg["sat_id"],
+                            "gnb_ws_endpoint": s_cfg["ws_url"],
+                            "ephemeris_ecef": ep_dict,
+                            "elevation_deg": sat_entry["elev_deg"],
+                            "slant_range_m": round(lm["slant_range_m"], 3),
+                            "one_way_delay_us": sat_entry["delay_us"],
+                            "doppler_shift_dl_hz": sat_entry["doppler_dl_hz"],
+                            "doppler_shift_ul_hz": sat_entry["doppler_ul_hz"],
+                            "fspl_dl_db": sat_entry["fspl_dl_db"],
+                        }
+                    )
+
+            # Calcula delays 3D reais para cada link ISL e grava JSON atômico para o ns-3.43
+            link_delays = []
+            for lk in isl_links:
+                u, v = int(lk["u"]), int(lk["v"])
+                dist_m = float(np.linalg.norm(pos_map[u] - pos_map[v]))
+                d_ms = max(1.0, (dist_m / C_LIGHT) * 1.0e3)
+                link_delays.append(
+                    {"u": u, "v": v, "distance_km": round(dist_m / 1000.0, 3), "delay_ms": round(d_ms, 3)}
+                )
+            feeder_dist_m = float(np.linalg.norm(pos_map[feeder_sat_idx] - ue_ecef))
+            feeder_ms = max(2.0, (feeder_dist_m / C_LIGHT) * 1.0e3)
+
+            if args.isl_delays_out:
+                tmp_d = args.isl_delays_out.with_suffix(".tmp")
+                tmp_d.write_text(
+                    json.dumps(
+                        {
+                            "tick": seq,
+                            "epoch_ms": epoch_ms,
+                            "feeder_sat_index": feeder_sat_idx,
+                            "feeder_ms": round(feeder_ms, 3),
+                            "links": link_delays,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                tmp_d.replace(args.isl_delays_out)
+
+            isl_delay_ms = feeder_ms + (sum(x["delay_ms"] for x in link_delays) / max(len(link_delays), 1))
+            if args.isl_state and args.isl_state.exists():
+                try:
+                    isl_delay_ms = float(json.loads(args.isl_state.read_text()).get("isl_delay_ms", isl_delay_ms))
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
+
+            if serving_legacy is not None:
+                serving_legacy["link_metrics"]["isl_delay_ms"] = round(isl_delay_ms, 3)
+
+            payload = {
+                "schema_version": "1.0",
+                "seq": seq,
+                "timestamp_utc": ts_utc,
+                "epoch_ms": epoch_ms,
+                "simulation_mode": "LEO-CONSTELLATION",
+                "ue_position_lla": {"latitude_deg": ue_lat, "longitude_deg": ue_lon, "altitude_m": ue_alt},
+                "serving_satellite": serving_legacy,
+                "neighbor_satellites": neighbors_legacy,
+                "sats": sats_out,
+            }
+            pub.send_multipart([topic, json.dumps(payload).encode("utf-8")])
+
+            if csv_writer and serving_legacy is not None:
+                lm0 = serving_legacy["link_metrics"]
+                row = [
+                    seq, epoch_ms, f"{t_elapsed:.2f}",
+                    lm0["elevation_deg"], lm0["slant_range_m"], lm0["one_way_delay_us"],
+                    lm0["doppler_shift_dl_hz"], lm0["doppler_shift_ul_hz"], lm0["fspl_dl_db"], lm0["isl_delay_ms"],
+                ]
+                for st in sats_out:
+                    row.extend([st["elev_deg"], round(st["range_km"] * 1000.0, 3), st["doppler_dl_hz"], int(st["visible"])])
+                csv_writer.writerow(row)
+                if seq % 10 == 0:
+                    csv_file.flush()
+
+            if seq == 0 and args.print_first:
+                for st in sats_out:
+                    tag = "[INIT]" if st["index"] == 1 else f"[INIT-SAT{st['index']}]"
+                    print(
+                        f"{tag} id={st['id']} elev={st['elev_deg']:.2f}deg range={st['range_km']:.3f}km "
+                        f"delay_us={st['delay_us']:.2f} doppler_dl={st['doppler_dl_hz']:.1f}Hz "
+                        f"doppler_ul={st['doppler_ul_hz']:.1f}Hz vis={int(st['visible'])} "
+                        f"pos=({st['pos_ecef'][0]},{st['pos_ecef'][1]},{st['pos_ecef'][2]}) "
+                        f"vel=({st['vel_ecef'][0]},{st['vel_ecef'][1]},{st['vel_ecef'][2]})",
+                        flush=True,
+                    )
+            elif seq % 10 == 0:
+                vis_str = ",".join(f"S{st['index']}:{st['elev_deg']:.1f}°({'V' if st['visible'] else 'R'})" for st in sats_out)
+                print(f"[TEL-M7 #{seq:04d}] t=+{t_elapsed:.1f}s {vis_str} feeder={feeder_ms:.2f}ms", flush=True)
+
+            seq += 1
+            sleep_s = (t_wall0 + seq * dt_s) - time.monotonic()
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+    finally:
+        if csv_file:
+            csv_file.close()
+        pub.close()
+        ctx.term()
+    return 0
+
+
+def propagate_walker_ecef_compat(t_s: float, orb: dict) -> tuple[np.ndarray, np.ndarray]:
+    return propagate_analytic_ecef(
+        t_s,
+        float(orb["r_sat_m"]),
+        float(orb["n_mean_rad_s"]),
+        float(orb["inc_rad"]),
+        float(orb["raan_rad"]),
+        float(orb["u_start_rad"]),
+    )
+
+
 def main() -> int:
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
@@ -227,9 +478,15 @@ def main() -> int:
     ap.add_argument("--num-sats", type=int, default=0, help="Número de satélites (1, 2 ou 3; 0 = auto via --multi-sat)")
     ap.add_argument("--sat-sep-s", type=float, default=160.0, help="Separação orbital temporal entre satélites adjacentes (s)")
     ap.add_argument("--isl-state", type=Path, default=None, help="JSON atualizado pelo ns-3 (isl_delay_ms)")
+    ap.add_argument("--topology", type=Path, default=None, help="topology.json N-sat (Marco 7 Walker/TLE)")
+    ap.add_argument("--isl-delays-out", type=Path, default=None, help="JSON atualizado a 10 Hz com delays 3D reais dos ISLs")
+    ap.add_argument("--min-elev-deg", type=float, default=None, help="Sobrescreve min_elev_deg da topology.json")
     ap.add_argument("--log-csv", type=Path, default=None, help="Arquivo CSV opcional para salvar telemetria")
-    ap.add_argument("--print-first", action="store_true", help="Imprime parâmetros iniciais para o validate_m3a.sh")
+    ap.add_argument("--print-first", action="store_true", help="Imprime parâmetros iniciais para scripts de validação")
     args = ap.parse_args()
+
+    if args.topology is not None:
+        return run_topology_mode(args)
 
     num_sats = args.num_sats if args.num_sats > 0 else (2 if args.multi_sat else 1)
     if num_sats < 1 or num_sats > 3:

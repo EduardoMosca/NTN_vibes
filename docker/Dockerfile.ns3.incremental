@@ -1,0 +1,5 @@
+# Rebuild incremental de ntn-ns3:latest quando ns3_leo_isl_bridge.cc for atualizado (ex.: Marco 7 --topology)
+FROM ntn-ns3:latest
+COPY ns3_leo_isl_bridge.cc /opt/ns-3.43/scratch/ns3_leo_isl_bridge.cc
+WORKDIR /opt/ns-3.43
+RUN ./ns3 build -j "$(nproc)" ns3_leo_isl_bridge

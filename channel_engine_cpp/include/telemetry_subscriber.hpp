@@ -6,8 +6,22 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace ntn {
+
+/// Telemetria genérica por satélite (Marco 7: array `sats[]` de tamanho N dinâmico).
+struct SatTelemetry {
+    int index = 0;
+    int pci = 0;
+    double elev_deg = -90.0;
+    double range_km = 0.0;
+    double delay_us = 2001.384;
+    double doppler_dl_hz = 0.0;
+    double doppler_ul_hz = 0.0;
+    double fspl_dl_db = 165.0;
+    bool visible = false;
+};
 
 /// Snapshot de telemetria orbital consumido pelo motor de canal (ntn.telemetry.v1).
 struct TelemetrySample {
@@ -36,6 +50,8 @@ struct TelemetrySample {
     double sat3_doppler_dl_hz = 0.0;
     double sat3_doppler_ul_hz = 0.0;
     double sat3_fspl_dl_db = 165.0;
+    // Array dinâmico N-satélite (Marco 7: campo `sats[]` em ntn.telemetry.v1)
+    std::vector<SatTelemetry> sats;
     bool valid = false;
 };
 
