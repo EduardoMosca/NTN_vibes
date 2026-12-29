@@ -670,6 +670,11 @@ int main(int argc, char** argv) {
                         const auto tel = tel_ptr->latest();
                         if (tel.valid && tel.seq != last_seq) {
                             const auto nominal_ramp = static_cast<std::size_t>(cfg.srate_hz * 0.1);
+                            const float w_cur[3] = {
+                                last_w1.load(std::memory_order_relaxed),
+                                last_w2.load(std::memory_order_relaxed),
+                                last_w3.load(std::memory_order_relaxed),
+                            };
                             auto apply_sat = [&](int s, bool present, double elev, double range, double delay_us,
                                                  double dop_hz, std::atomic<double>& snr_atom) {
                                 if (!present) return;
@@ -687,9 +692,12 @@ int main(int argc, char** argv) {
                                 has_prev[s] = true;
                                 prev_d[s] = raw_d;
                                 prev_f[s] = dop_hz;
+                                // Enquanto o satélite estiver mudo (w_i == 0 em 3-sat), dá snap imediato
+                                // para evitar estado `current_` congelado ao acordar no handover.
+                                const std::size_t ramp_s = (n_sats >= 3 && w_cur[s] <= 0.0f) ? 0u : ext.ramp_samples;
                                 ntn::LeoChannelParams p{ext.delay_samples, ext.doppler_hz, g, 0.0f};
-                                if (gpu_dsps[s]) gpu_dsps[s]->set_target_params(p, ext.ramp_samples);
-                                else cpu_dsps[s]->set_target_params(p, ext.ramp_samples);
+                                if (gpu_dsps[s]) gpu_dsps[s]->set_target_params(p, ramp_s);
+                                else cpu_dsps[s]->set_target_params(p, ramp_s);
                             };
 
                             apply_sat(0, true, tel.elevation_deg, tel.slant_range_m, tel.one_way_delay_us,
@@ -910,6 +918,11 @@ int main(int argc, char** argv) {
                         logged_first_ul = true;
                     }
 
+                    const float w_sat = (sat_idx == 1) ? last_w1.load(std::memory_order_relaxed)
+                                      : (sat_idx == 2) ? last_w2.load(std::memory_order_relaxed)
+                                                       : last_w3.load(std::memory_order_relaxed);
+                    const bool skip_dsp = (n_sats >= 3 && w_sat <= 0.0f);
+
                     if (tel_ptr) {
                         const auto tel = tel_ptr->latest();
                         if (tel.valid && tel.seq != last_seq) {
@@ -940,16 +953,12 @@ int main(int argc, char** argv) {
                                 has_prev_tel = true;
                                 prev_delay_s = raw_d;
                                 prev_dop_hz = dop_hz;
-                                dsp.set_target_params({ext.delay_samples, ext.doppler_hz, g, 0.0f}, ext.ramp_samples);
+                                const std::size_t ramp_s = skip_dsp ? 0u : ext.ramp_samples;
+                                dsp.set_target_params({ext.delay_samples, ext.doppler_hz, g, 0.0f}, ramp_s);
                             }
                             last_seq = tel.seq;
                         }
                     }
-
-                    const float w_sat = (sat_idx == 1) ? last_w1.load(std::memory_order_relaxed)
-                                      : (sat_idx == 2) ? last_w2.load(std::memory_order_relaxed)
-                                                       : last_w3.load(std::memory_order_relaxed);
-                    const bool skip_dsp = (n_sats >= 3 && w_sat <= 0.0f);
 
                     const ntn::Cf32* send_ptr = zero_buf.data();
                     if (!skip_dsp) {
@@ -993,7 +1002,7 @@ int main(int argc, char** argv) {
             }
         };
 
-        auto run_multi_ul_reader = [zmq_ctx, &cfg, n_sats, ul_mutex, ul_cv, ul_queues]() {
+        auto run_multi_ul_reader = [zmq_ctx, &cfg, n_sats, &ul_stats, ul_mutex, ul_cv, ul_queues]() {
             try {
                 void* req_ue = zmq_socket(zmq_ctx, ZMQ_REQ);
                 if (!req_ue) {
@@ -1043,7 +1052,10 @@ int main(int argc, char** argv) {
                         {
                             std::lock_guard<std::mutex> lk(*ul_mutex);
                             for (int s = 0; s < n_sats; ++s) {
-                                (*ul_queues)[s]->push(ptr, sc);
+                                const std::size_t pushed = (*ul_queues)[s]->push(ptr, sc);
+                                if (pushed < sc) {
+                                    ul_stats.slip.fetch_add(sc - pushed, std::memory_order_relaxed);
+                                }
                             }
                         }
                         ul_cv->notify_all();

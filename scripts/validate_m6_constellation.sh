@@ -50,7 +50,7 @@ T_START_S="${T_START_S:-35}"
 SNR_ZENITH_DB="${SNR_ZENITH_DB:-14.5}"
 NTN_PROFILE="${NTN_PROFILE:-rural}"
 TDL_PROFILE="${TDL_PROFILE:-ntn-tdl-d}"
-TA_MARGIN_US="${TA_MARGIN_US:-1.0}"
+TA_MARGIN_US="${TA_MARGIN_US:-3.0}"
 BASE_ISL_MS="${BASE_ISL_MS:-10.0}"
 AMP_ISL_MS="${AMP_ISL_MS:-4.0}"
 
@@ -93,14 +93,39 @@ consolidate_m6_results() {
   fi
   echo "--- Resumo ping 10 Hz ---"
   tail -n 5 "${PING_LOG}" || true
-  echo "--- Eventos XnAP / Handover (gNB1 PCI=1) ---"
-  grep -E "Handover|SNStatusTransfer|UEContextRelease|rrcReconfiguration" "${IPC_DIR}/gnb_m6_sat1.log" 2>/dev/null | head -n 30 || true
-  echo "--- Eventos XnAP / Handover / NGAP (gNB2 PCI=2) ---"
-  grep -E "Handover|SNStatusTransfer|UEContextRelease|PathSwitch|PRACH|rrcReconfiguration|UE created" "${IPC_DIR}/gnb_m6_sat2.log" 2>/dev/null | head -n 40 || true
-  echo "--- Eventos XnAP / Handover / NGAP (gNB3 PCI=3) ---"
-  grep -E "Handover|SNStatusTransfer|UEContextRelease|PathSwitch|PRACH|rrcReconfiguration|UE created" "${IPC_DIR}/gnb_m6_sat3.log" 2>/dev/null | head -n 30 || true
-  echo "--- Checagem pós-HO: RLC max RETX / RRC re-establishment (OAI UE) ---"
-  grep -E "max RETX|re-establishment|Initial sync successful|reconfigurationWithSync|4-Step RA" "${IPC_DIR}/oaiue_stdout.log" 2>/dev/null | head -n 30 || true
+  echo "--- Eventos XnAP / NGAP / RRC / CU-CP / CU-UP (gNB1 PCI=1) ---"
+  grep -E "XNAP|NGAP|RRC|CU-CP|CU-UP|Handover|SNStatusTransfer|UEContextRelease|rrcReconfiguration|rrcReestablishment|UE created" "${IPC_DIR}/gnb_m6_sat1.log" 2>/dev/null \
+    | grep -Ev "PRACH:|measurementReport|SIB19 msg update|Run periodic" || true
+  echo "--- Eventos XnAP / NGAP / RRC / CU-CP / CU-UP (gNB2 PCI=2) ---"
+  grep -E "XNAP|NGAP|RRC|CU-CP|CU-UP|Handover|SNStatusTransfer|UEContextRelease|PathSwitch|rrcReconfiguration|rrcReestablishment|UE created" "${IPC_DIR}/gnb_m6_sat2.log" 2>/dev/null \
+    | grep -Ev "PRACH:|measurementReport|SIB19 msg update|Run periodic" || true
+  echo "--- Eventos XnAP / NGAP / RRC / CU-CP / CU-UP (gNB3 PCI=3) ---"
+  grep -E "XNAP|NGAP|RRC|CU-CP|CU-UP|Handover|SNStatusTransfer|UEContextRelease|PathSwitch|rrcReconfiguration|rrcReestablishment|UE created" "${IPC_DIR}/gnb_m6_sat3.log" 2>/dev/null \
+    | grep -Ev "PRACH:|measurementReport|SIB19 msg update|Run periodic" || true
+  echo "--- Detecções reais de PRACH (detection_metric >= 3.0) ---"
+  python3 - <<PY
+import re
+from pathlib import Path
+pat = re.compile(r"detection_metric=([0-9]+(?:\.[0-9]+)?)")
+for idx in (1, 2, 3):
+    p = Path(f"${IPC_DIR}/gnb_m6_sat{idx}.log")
+    if not p.exists():
+        continue
+    hits = []
+    total_prach = 0
+    for line in p.read_text(errors="ignore").splitlines():
+        if "PRACH:" not in line:
+            continue
+        total_prach += 1
+        m = pat.search(line)
+        if m and float(m.group(1)) >= 3.0:
+            hits.append(line)
+    print(f"  [gNB{idx} PCI={idx}] PRACH reais (>=3.0): {len(hits)} (total bruto={total_prach})")
+    for h in hits[:15]:
+        print(f"    {h}")
+PY
+  echo "--- Checagem pós-HO: Sync / RA / RLC max RETX / RRC re-establishment (OAI UE) ---"
+  grep -E "max RETX|re-establishment|Initial sync successful|reconfigurationWithSync|4-Step RA|Timer T304|Timer T430|Got RAPID RAR|RA succeeded|handoverFailure|setting epoch_hfn|timing_advance_ntn" "${IPC_DIR}/oaiue_stdout.log" 2>/dev/null | head -n 80 || true
 
   python3 - <<PY
 import csv, datetime as dt, json, math, re
@@ -195,8 +220,8 @@ def parse_gnb_metrics(stdout_path: str, anchor_ts, pci_filter: int):
 
 metrics_by_pci = {
     1: parse_gnb_metrics("${IPC_DIR}/gnb1_stdout.log", first_log_ts("${IPC_DIR}/gnb_m6_sat1.log", r"c-rnti=0x"), 1),
-    2: parse_gnb_metrics("${IPC_DIR}/gnb2_stdout.log", first_log_ts("${IPC_DIR}/gnb_m6_sat2.log", r"PRACH:"), 2),
-    3: parse_gnb_metrics("${IPC_DIR}/gnb3_stdout.log", first_log_ts("${IPC_DIR}/gnb_m6_sat3.log", r"PRACH:"), 3),
+    2: parse_gnb_metrics("${IPC_DIR}/gnb2_stdout.log", first_log_ts("${IPC_DIR}/gnb_m6_sat2.log", r"c-rnti=0x"), 2),
+    3: parse_gnb_metrics("${IPC_DIR}/gnb3_stdout.log", first_log_ts("${IPC_DIR}/gnb_m6_sat3.log", r"c-rnti=0x"), 3),
 }
 
 def nearest_metric(rows, ts_s: float):
@@ -309,19 +334,18 @@ run_docker_mode() {
   mkdir -p "${LOG_DIR}" "${IPC_DIR}"
   chmod 0777 "${LOG_DIR}" "${IPC_DIR}" 2>/dev/null || true
 
-  if ! docker run --rm --name ntn-ch-check -v ntn-build:/workspace/build "${d_ch_img}" \
-      test -x /workspace/build/channel_engine_cpp_docker/channel_engine; then
-    echo "=== [Prep Docker] Compilando channel_engine_cpp em ${d_ch_img} ==="
-    docker run --rm --name ntn-ch-build \
-      -v "${PROJECT_ROOT}:/workspace" \
-      -v ntn-build:/workspace/build \
-      "${d_ch_img}" \
-      bash -euo pipefail -c "
+  echo "=== [Prep Docker] Garantindo build incremental de channel_engine_cpp em ${d_ch_img} ==="
+  docker run --rm --name ntn-ch-build \
+    -v "${PROJECT_ROOT}:/workspace" \
+    -v ntn-build:/workspace/build \
+    "${d_ch_img}" \
+    bash -euo pipefail -c "
+      if [[ ! -f /workspace/build/channel_engine_cpp_docker/build.ninja ]]; then
         cmake -S /workspace/channel_engine_cpp -B /workspace/build/channel_engine_cpp_docker -G Ninja \
           -DCMAKE_BUILD_TYPE=Release -DENABLE_OPENCL=ON -DENABLE_NATIVE_ARCH=ON -DBUILD_TESTING=OFF
-        cmake --build /workspace/build/channel_engine_cpp_docker -j \$(nproc)
-      "
-  fi
+      fi
+      cmake --build /workspace/build/channel_engine_cpp_docker -j \$(nproc)
+    "
 
   echo "=== [1-3/7 Docker] Subindo ntn-underlay, ntn-mgmt, ntn-open5gs, ntn-ns3 e ntn-sat1..3 ==="
   NUM_SATS=3 BASE_ISL_MS="${BASE_ISL_MS}" AMP_ISL_MS="${AMP_ISL_MS}" NS3_DURATION_S=260 START_SATS=1 \
@@ -453,7 +477,7 @@ PY
     python3 /workspace/ran/sib19_updater.py \
       --telemetry ipc://${IPC_DIR}/orbital_telemetry.ipc \
       --ws-url ws://10.99.0.11:8001 --ws2-url ws://10.99.0.12:8001 --ws3-url ws://10.99.0.13:8001 \
-      --satellite-idx 0 --period-s 3.0 > ${SIB_LOG} 2>&1
+      --satellite-idx 0 --period-s 5.0 > ${SIB_LOG} 2>&1
   "
 
   LIVE_DOPPLER_DL="$(python3 -c "
@@ -725,7 +749,7 @@ podman logs --since "${RUN_START_ISO}" open5gs_5gc 2>&1 | grep -E "gNB|Number of
 python3 "${PROJECT_ROOT}/ran/sib19_updater.py" \
   --telemetry "ipc://${IPC_DIR}/orbital_telemetry.ipc" \
   --ws-url "ws://10.99.0.11:8001" --ws2-url "ws://10.99.0.12:8001" --ws3-url "ws://10.99.0.13:8001" \
-  --satellite-idx 0 --period-s 3.0 > "${SIB_LOG}" 2>&1 &
+  --satellite-idx 0 --period-s 5.0 > "${SIB_LOG}" 2>&1 &
 SIB_PID=$!
 
 LIVE_DOPPLER_DL="$(python3 -c "
