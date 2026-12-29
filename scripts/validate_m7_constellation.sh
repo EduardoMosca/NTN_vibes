@@ -252,9 +252,15 @@ if [[ "${TDL_PROFILE}" != "none" ]]; then
   local_lb_flags+=" --tdl-profile ${TDL_PROFILE}"
 fi
 
+RF_SATS_FLAG=()
+if [[ -n "${HO_CHAIN_IDX}" ]]; then
+  RF_SATS_FLAG=(--rf-sats "${HO_CHAIN_IDX}")
+fi
+
 docker exec -d ntn-channel bash -c "
   stdbuf -oL -eL ${CH_BIN} \
     --mode multi-leo --num-sats ${ACTUAL_N} --ipc-dir ${IPC_DIR} \
+    ${RF_SATS_FLAG[*]} \
     --backend ${BACKEND} --realtime-pace \
     --ho-gain-profile --ho-chain '${HO_CHAIN_IDX}' --ho-trigger-files '${HO_TRIG_CSV}' \
     --ho-ramp-s ${HO_RAMP_S} \
@@ -301,6 +307,7 @@ docker exec -d ntn-channel bash -c "
   python3 /workspace/ran/sib19_updater.py \
     --telemetry ipc://${IPC_DIR}/orbital_telemetry.ipc \
     --topology /workspace/configs/generated/topology.json \
+    --only-visible \
     --satellite-idx 0 --period-s 3.0 > ${SIB_LOG} 2>&1
 "
 for i in $(seq 1 20); do
@@ -387,14 +394,41 @@ echo "--- HO Trigger Log ---"
 cat "${HO_LOG}" 2>/dev/null || true
 echo "--- Resumo Ping 10 Hz ---"
 tail -n 5 "${PING_LOG}" || true
-echo "--- Eventos XnAP / NGAP / RRC (gNBs visíveis) ---"
-for i in $(seq 1 "${ACTUAL_N}"); do
+echo "--- Eventos Críticos XnAP / NGAP / RRC (gNBs visíveis, sem truncar por setup) ---"
+IFS=',' read -ra VIS_SATS_ARR <<< "${HO_CHAIN_IDX}"
+for i in "${VIS_SATS_ARR[@]}"; do
+  [[ -z "${i}" ]] && continue
   echo "  [gNB${i}]"
-  grep -E "XNAP|NGAP|RRC|CU-CP|Handover|SNStatusTransfer|UEContextRelease|PathSwitch|rrcReconfiguration|rrcReestablishment" \
-    "${IPC_DIR}/gnb_m7_sat${i}.log" 2>/dev/null | grep -Ev "PRACH:|measurementReport|SIB19 msg update|Run periodic" | head -n 25 || true
+  grep -E "Handover|SNStatusTransfer|UEContextRelease|PathSwitch|rrcReconfiguration|rrcReestablishment|UEContextReleaseRequest|HO" \
+    "${IPC_DIR}/gnb_m7_sat${i}.log" 2>/dev/null | grep -Ev "PRACH:|measurementReport|SIB19 msg update|Run periodic" || true
 done
+echo "--- Detecções reais de PRACH (detection_metric >= 3.0) ---"
+python3 - <<PY
+import re
+from pathlib import Path
+pat = re.compile(r"detection_metric=([0-9]+(?:\.[0-9]+)?)")
+vis = [x.strip() for x in "${HO_CHAIN_IDX}".split(",") if x.strip()]
+for idx_s in vis:
+    p = Path(f"${IPC_DIR}/gnb_m7_sat{idx_s}.log")
+    if not p.exists():
+        continue
+    hits = []
+    total_prach = 0
+    for line in p.read_text(errors="ignore").splitlines():
+        if "PRACH:" not in line:
+            continue
+        total_prach += 1
+        m = pat.search(line)
+        if m and float(m.group(1)) >= 3.0:
+            hits.append(line)
+    print(f"  [gNB{idx_s} PCI={idx_s}] PRACH reais (>=3.0): {len(hits)} (total bruto={total_prach})")
+    for h in hits[:15]:
+        print(f"    {h}")
+PY
+echo "--- SIB19 Updater (visíveis) ---"
+tail -n 10 "${SIB_LOG}" 2>/dev/null || true
 echo "--- channel_engine_cpp (eff_msps, pesos, sample_slip) ---"
-grep -E "HO #[0-9]+ trigger|\[STATS\]" "${CH_LOG}" | tail -n 12 || true
+grep -E "HO #[0-9]+ trigger|\[MULTI-DL\]|\[STATS\]" "${CH_LOG}" | tail -n 15 || true
 echo "--- OAI UE PCIs / re-establishments ---"
 grep -E "Initial sync successful|re-establishment|max RETX|RA succeeded|handoverFailure" "${IPC_DIR}/oaiue_stdout.log" 2>/dev/null | head -n 30 || true
 echo "--- Resumo CSV / telemetria ---"

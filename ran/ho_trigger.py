@@ -49,11 +49,22 @@ def parse_target_epoch_pair(lines: list[str], min_lead_frames: int) -> tuple[int
 
 
 async def wait_for_future_target_epoch(
-    gnb2_log: Path, min_lead_frames: int, timeout_s: float = 15.0
+    gnb2_log: Path,
+    min_lead_frames: int,
+    timeout_s: float = 15.0,
+    min_fallback_frames: int = 6,
 ) -> tuple[int, int] | None:
-    """Aguarda um SIB19 msg update fresco no gNB alvo com epoch_slot futuro seguro (sem wrap-around)."""
+    """Aguarda um SIB19 msg update fresco no gNB alvo com epoch_slot futuro seguro (sem wrap-around).
+
+    Nota: no OCUDU o timer periódico de SIB19 dispara a cada `si_period_rf * 10 = 640 ms` (64 frames).
+    Em 1.0x tempo real, a fase `(epoch_sfn - cur_sfn) % 64` pode permanecer fixa no valor de boot; se
+    detectarmos fase estável >= `min_fallback_frames` (ex.: +10 frames = 100 ms), retornamos imediatamente
+    para evitar timeout de 15 s. Se < `min_fallback_frames`, esperamos até `min(timeout_s, 4.0)` s por
+    eventual deriva e depois usamos o próximo epoch futuro válido.
+    """
     start_pos = gnb2_log.stat().st_size if gnb2_log.exists() else 0
-    deadline = time.monotonic() + timeout_s
+    t_start = time.monotonic()
+    deadline = t_start + timeout_s
     cur_sfn: int | None = None
     partial = ""
     seen_phases: list[int] = []
@@ -92,13 +103,33 @@ async def wait_for_future_target_epoch(
                         # Aceita apenas par fresco futuro sem wrap-around próximo de 1024 -> 0.
                         if ep_sfn >= cur_sfn + min_lead_frames and ep_sfn < 1016:
                             return (cur_sfn, ep_sfn)
-                        if not warned_short_phase and len(seen_phases) >= 3 and max(seen_phases) < min_lead_frames:
-                            print(
-                                f"AVISO: [HO-TRIGGER] Fase fixa SIB19 em {gnb2_log.name} é +{phase} frames "
-                                f"(< mínimo {min_lead_frames}); continuando espera até {timeout_s:.1f}s.",
-                                flush=True,
-                            )
-                            warned_short_phase = True
+                        if (
+                            len(seen_phases) >= 2
+                            and abs(seen_phases[-1] - seen_phases[-2]) <= 1
+                            and ep_sfn > cur_sfn
+                            and ep_sfn < 1016
+                        ):
+                            if phase >= min_fallback_frames:
+                                print(
+                                    f"[HO-TRIGGER] Fase fixa SIB19 em {gnb2_log.name} é +{phase} frames "
+                                    f"(>= fallback {min_fallback_frames}); disparando alinhado sem aguardar timeout.",
+                                    flush=True,
+                                )
+                                return (cur_sfn, ep_sfn)
+                            if (time.monotonic() - t_start) >= min(timeout_s, 4.0):
+                                print(
+                                    f"AVISO: [HO-TRIGGER] Fase fixa SIB19 em {gnb2_log.name} permaneceu em "
+                                    f"+{phase} frames após 4.0s; usando epoch futuro válido ({cur_sfn}->{ep_sfn}).",
+                                    flush=True,
+                                )
+                                return (cur_sfn, ep_sfn)
+                            if not warned_short_phase:
+                                print(
+                                    f"AVISO: [HO-TRIGGER] Fase fixa SIB19 em {gnb2_log.name} é +{phase} frames "
+                                    f"(< fallback {min_fallback_frames}); aguardando até {min(timeout_s, 4.0):.1f}s.",
+                                    flush=True,
+                                )
+                                warned_short_phase = True
                         cur_sfn = None
         await asyncio.sleep(0.01)
     return None
@@ -178,6 +209,7 @@ async def execute_one_hop(
     ramp_lead_ms: float,
     epoch_lead_frames: int,
     epoch_timeout_s: float,
+    min_fallback_frames: int,
     rnti_timeout_s: float,
     trigger_file: Path,
     wait_reconfig: bool = False,
@@ -212,7 +244,10 @@ async def execute_one_hop(
     target_epoch_sfn: int | None = None
     if gnb2_log is not None:
         aligned = await wait_for_future_target_epoch(
-            gnb2_log, epoch_lead_frames, timeout_s=epoch_timeout_s
+            gnb2_log,
+            epoch_lead_frames,
+            timeout_s=epoch_timeout_s,
+            min_fallback_frames=min_fallback_frames,
         )
         if aligned is not None:
             target_cur_sfn, target_epoch_sfn = aligned
@@ -338,6 +373,7 @@ async def run(args: argparse.Namespace) -> int:
                 ramp_lead_ms=args.ramp_lead_ms,
                 epoch_lead_frames=args.epoch_lead_frames,
                 epoch_timeout_s=args.epoch_timeout_s,
+                min_fallback_frames=args.min_fallback_frames,
                 rnti_timeout_s=args.rnti_timeout_s,
                 trigger_file=trig_files[idx],
                 wait_reconfig=(idx > 0),
@@ -366,6 +402,7 @@ async def run(args: argparse.Namespace) -> int:
         ramp_lead_ms=args.ramp_lead_ms,
         epoch_lead_frames=args.epoch_lead_frames,
         epoch_timeout_s=args.epoch_timeout_s,
+        min_fallback_frames=args.min_fallback_frames,
         rnti_timeout_s=args.rnti_timeout_s,
         trigger_file=args.trigger_file,
         wait_reconfig=False,
@@ -383,6 +420,7 @@ def main() -> int:
     ap.add_argument("--gnb-log", type=Path, default=Path("/tmp/ntn5g/gnb_m5_sat1.log"))
     ap.add_argument("--gnb2-log", default="/tmp/ntn5g/gnb_m5_sat2.log", help="Log do gNB2 alvo (vazio desabilita alinhamento)")
     ap.add_argument("--epoch-lead-frames", type=int, default=12, help="Folga mínima de frames até epoch_slot do alvo")
+    ap.add_argument("--min-fallback-frames", type=int, default=6, help="Fallback imediato se fase fixa SIB19 estiver travada em >= N frames")
     ap.add_argument("--epoch-timeout-s", type=float, default=15.0, help="Timeout aguardando SIB19 futuro válido no alvo (s)")
     ap.add_argument("--ue-log", type=Path, default=Path("/tmp/ntn5g/oaiue_stdout.log"))
     ap.add_argument("--serving-pci", type=int, default=1)

@@ -336,3 +336,37 @@ TEST(DualSatMixerTest, FullTopologyPayloadParsingAndN5Parity) {
         EXPECT_NEAR(out5[i].imag(), out3[i].imag(), 1e-6f);
     }
 }
+
+TEST(DualSatMixerTest, N5MixWithNullRelayPointersAndNonContiguousRfSats) {
+    // Valida mix_nsat_dl com ponteiros nullptr para relays desacoplados (--rf-sats),
+    // tanto contíguos {0,1,2} quanto não-contíguos {0,2,4}.
+    constexpr std::size_t kN = 128;
+    std::vector<ntn::Cf32> b0(kN, {0.4f, -0.2f});
+    std::vector<ntn::Cf32> b2(kN, {-0.1f, 0.5f});
+    std::vector<ntn::Cf32> b4(kN, {0.6f, 0.3f});
+    std::vector<ntn::Cf32> out(kN);
+
+    const std::vector<const ntn::Cf32*> ptrs_contig = {b0.data(), b2.data(), b4.data(), nullptr, nullptr};
+    const std::vector<float> w_contig = {0.85f, 0.15f, 0.0f, 0.0f, 0.0f};
+    ntn::mix_nsat_dl(ptrs_contig, w_contig, out.data(), kN);
+    for (const auto& v : out) {
+        ASSERT_TRUE(std::isfinite(v.real()) && std::isfinite(v.imag()));
+        EXPECT_NEAR(v.real(), 0.85f * 0.4f + 0.15f * (-0.1f), 1e-6f);
+        EXPECT_NEAR(v.imag(), 0.85f * (-0.2f) + 0.15f * 0.5f, 1e-6f);
+    }
+
+    const std::vector<int> chain_nc = {0, 2, 4};
+    const auto w_nc = ntn::compute_nsat_ho_weights(5, chain_nc, 1, 0.30, 0.25);
+    const std::vector<const ntn::Cf32*> ptrs_nc = {b0.data(), nullptr, b2.data(), nullptr, b4.data()};
+    EXPECT_FLOAT_EQ(w_nc[0], 0.0f);
+    EXPECT_FLOAT_EQ(w_nc[1], 0.0f);
+    EXPECT_NEAR(w_nc[2], 0.85f, 1e-5f);
+    EXPECT_FLOAT_EQ(w_nc[3], 0.0f);
+    EXPECT_NEAR(w_nc[4], 0.15f, 1e-5f);
+    ntn::mix_nsat_dl(ptrs_nc, w_nc, out.data(), kN);
+    for (const auto& v : out) {
+        ASSERT_TRUE(std::isfinite(v.real()) && std::isfinite(v.imag()));
+        EXPECT_NEAR(v.real(), 0.85f * (-0.1f) + 0.15f * 0.6f, 1e-6f);
+        EXPECT_NEAR(v.imag(), 0.85f * 0.5f + 0.15f * 0.3f, 1e-6f);
+    }
+}

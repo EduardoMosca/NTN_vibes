@@ -31,6 +31,7 @@ MU_EARTH = 3.986004418e14  # m^3/s^2
 OMEGA_EARTH = 7.2921159e-5  # rad/s
 C_LIGHT = 299792458.0  # m/s
 J2_EARTH = 1.08262668e-3
+MIN_ISL_LOS_ALT_M = 100_000.0  # R_earth + 100 km de margem atmosférica/geométrica
 
 DEFAULT_DL_FREQ_HZ = 2185.0e6
 DEFAULT_UL_FREQ_HZ = 1995.0e6
@@ -387,12 +388,18 @@ def render_ocudu_yaml(
     if not peer_conns:
         peer_conns = "          []"
 
-    ncells_ref = "\n".join(
-        f"          - nr_cell_id: 0x{all_sats_by_idx[p]['nci']:x}\n            report_configs: [2]"
-        for p in xnap_peers
-    )
+    # Mantém em mobility.cells apenas vizinhos com visada na janela do UE (evita medir relay inalcançável).
+    vis_peers = [p for p in xnap_peers if all_sats_by_idx[p].get("in_ue_window", True)]
+    if vis_peers:
+        ncells_ref = "\n".join(
+            f"          - nr_cell_id: 0x{all_sats_by_idx[p]['nci']:x}\n            report_configs: [2]"
+            for p in vis_peers
+        )
+        ncells_block_header = f"        ncells:\n{ncells_ref}\n"
+    else:
+        ncells_block_header = ""
     ncells_defs = []
-    for p in xnap_peers:
+    for p in vis_peers:
         nb = all_sats_by_idx[p]
         lat = round(DEFAULT_UE_LAT + 0.05 * (nb["index"] - 1), 4)
         lon = round(DEFAULT_UE_LON + 0.05 * (nb["index"] - 1), 4)
@@ -417,7 +424,7 @@ def render_ocudu_yaml(
             dl: lhcp
             ul: rhcp"""
         )
-    ncells_block = "\n".join(ncells_defs)
+    ncells_block = ("\n".join(ncells_defs) + "\n") if ncells_defs else ""
 
     return f"""# Marco 7 — OCUDU gNB {idx} ({sat['sat_id']}, {ip}/24, PCI={pci}, gnb_id={gnb_id}, nci={nci_hex})
 # Gerado automaticamente por ran/constellation_gen.py | in_ue_window={str(sat['in_ue_window']).lower()}
@@ -451,10 +458,7 @@ cu_cp:
     cells:
       - nr_cell_id: {nci_hex}
         periodic_report_cfg_id: 1
-        ncells:
-{ncells_ref}
-{ncells_block}
-    report_configs:
+{ncells_block_header}{ncells_block}    report_configs:
       - report_cfg_id: 1
         report_type: periodical
         report_interval_ms: 1024
@@ -584,18 +588,35 @@ remote_control:
 """
 
 
+def isl_segment_min_altitude_m(p1: np.ndarray, p2: np.ndarray) -> float:
+    """Menor altitude do segmento 3D [p1, p2] em relação à superfície esférica WGS84_A (m)."""
+    d = p2 - p1
+    l2 = float(np.dot(d, d))
+    if l2 < 1e-9:
+        return float(np.linalg.norm(p1)) - WGS84_A
+    t = max(0.0, min(1.0, -float(np.dot(p1, d)) / l2))
+    closest = p1 + t * d
+    return float(np.linalg.norm(closest)) - WGS84_A
+
+
 def build_isl_graph(sats: list[dict[str, Any]], init_pos_map: dict[int, np.ndarray]) -> list[dict[str, Any]]:
-    """Constrói grafo ISL conectado (intra-plano + inter-plano) usando distâncias 3D reais."""
+    """Constrói grafo ISL conectado (intra-plano + inter-plano) com linha de visada livre (> R_earth + 100 km)."""
     edges_seen: set[tuple[int, int]] = set()
     isl_links: list[dict[str, Any]] = []
+    adj: dict[int, set[int]] = {int(s["index"]): set() for s in sats}
 
-    def add_edge(u: int, v: int, link_type: str) -> None:
+    def add_edge(u: int, v: int, link_type: str) -> bool:
         if u == v:
-            return
+            return False
         a, b = (u, v) if u < v else (v, u)
         if (a, b) in edges_seen:
-            return
+            return True
+        min_alt_m = isl_segment_min_altitude_m(init_pos_map[a], init_pos_map[b])
+        if min_alt_m <= MIN_ISL_LOS_ALT_M:
+            return False
         edges_seen.add((a, b))
+        adj[a].add(b)
+        adj[b].add(a)
         dist_m = float(np.linalg.norm(init_pos_map[a] - init_pos_map[b]))
         delay_ms = max(1.0, (dist_m / C_LIGHT) * 1.0e3)
         isl_links.append(
@@ -606,34 +627,74 @@ def build_isl_graph(sats: list[dict[str, Any]], init_pos_map: dict[int, np.ndarr
                 "type": link_type,
                 "init_distance_km": round(dist_m / 1000.0, 3),
                 "init_delay_ms": round(delay_ms, 3),
+                "min_los_alt_km": round(min_alt_m / 1000.0, 1),
                 "subnet": f"10.60.{len(isl_links) + 1}.0/30",
             }
         )
+        return True
 
     planes: dict[int, list[dict[str, Any]]] = {}
     for s in sats:
         planes.setdefault(int(s["plane"]), []).append(s)
     plane_ids = sorted(planes.keys())
 
-    # Intra-plano: cadeia entre satélites do mesmo plano
+    # Intra-plano: cadeia entre satélites do mesmo plano (LOS livre)
     for p_id in plane_ids:
         members = sorted(planes[p_id], key=lambda x: x["slot_in_plane"])
         for i in range(len(members) - 1):
             add_edge(members[i]["index"], members[i + 1]["index"], "intra_plane")
 
-    # Inter-plano: cross-links ligando planos adjacentes para garantir grafo conexo
+    # Inter-plano: cross-links entre planos adjacentes priorizando pares padrão com LOS livre
     for k in range(len(plane_ids) - 1):
         p_a = sorted(planes[plane_ids[k]], key=lambda x: x["slot_in_plane"])
         p_b = sorted(planes[plane_ids[k + 1]], key=lambda x: x["slot_in_plane"])
-        # Conecta o último do plano A ao primeiro do plano B + par mais próximo extra se houver
-        add_edge(p_a[-1]["index"], p_b[0]["index"], "inter_plane")
-        if len(p_a) >= 2 and len(p_b) >= 2:
-            add_edge(p_a[0]["index"], p_b[0]["index"], "inter_plane")
+        added_any = False
+        if add_edge(p_a[-1]["index"], p_b[0]["index"], "inter_plane"):
+            added_any = True
+        if len(p_a) >= 2 and len(p_b) >= 2 and add_edge(p_a[0]["index"], p_b[0]["index"], "inter_plane"):
+            added_any = True
+        if not added_any:
+            candidates: list[tuple[float, float, int, int]] = []
+            for sa in p_a:
+                for sb in p_b:
+                    ia, ib = int(sa["index"]), int(sb["index"])
+                    alt_m = isl_segment_min_altitude_m(init_pos_map[ia], init_pos_map[ib])
+                    if alt_m > MIN_ISL_LOS_ALT_M:
+                        dist_m = float(np.linalg.norm(init_pos_map[ia] - init_pos_map[ib]))
+                        candidates.append((dist_m, -alt_m, ia, ib))
+            if candidates:
+                candidates.sort()
+                _, _, ia, ib = candidates[0]
+                add_edge(ia, ib, "inter_plane")
 
-    # Segurança: garante conectividade total mesmo em agrupamento irregular
-    if len(sats) >= 2 and not isl_links:
-        for i in range(len(sats) - 1):
-            add_edge(sats[i]["index"], sats[i + 1]["index"], "intra_plane")
+    # Garante conectividade total usando somente arestas com LOS desobstruída.
+    all_nodes = [int(s["index"]) for s in sats]
+    while len(all_nodes) >= 2:
+        visited: set[int] = set()
+        stack = [all_nodes[0]]
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            stack.extend(adj[cur] - visited)
+        if len(visited) == len(all_nodes):
+            break
+        remaining = [n for n in all_nodes if n not in visited]
+        best_pair: tuple[float, int, int] | None = None
+        for u in visited:
+            for v in remaining:
+                alt_m = isl_segment_min_altitude_m(init_pos_map[u], init_pos_map[v])
+                if alt_m > MIN_ISL_LOS_ALT_M:
+                    dist_m = float(np.linalg.norm(init_pos_map[u] - init_pos_map[v]))
+                    if best_pair is None or dist_m < best_pair[0]:
+                        best_pair = (dist_m, u, v)
+        if best_pair is None:
+            raise RuntimeError(
+                f"Não foi possível conectar o grafo ISL com LOS livre (> R_earth + {MIN_ISL_LOS_ALT_M/1000:.0f} km); "
+                f"componentes desconectados: {sorted(visited)} vs {sorted(remaining)}"
+            )
+        add_edge(best_pair[1], best_pair[2], "inter_plane")
 
     return isl_links
 
@@ -694,8 +755,9 @@ def generate_walker_sats(args: argparse.Namespace, ue_ecef: np.ndarray, ue_up: n
         if p == 0:
             raan_r = raan0
         else:
-            # Deslocamento Walker-Delta em RAAN garantindo nós relay ISL fora da visada do UE
-            raan_offset_deg = 120.0 + (p - 1) * (240.0 / max(planes - 1, 1)) if planes >= 2 else 0.0
+            # Planos adjacentes realistas (+22° RAAN por plano) garantindo relays fora da visada do UE
+            # (elev entre -25° e -5°) com linha de visada ISL livre acima de R_earth + 100 km.
+            raan_offset_deg = 22.0 * p
             raan_r = raan0 + math.radians(raan_offset_deg)
 
         for k in range(counts[p]):
@@ -703,7 +765,7 @@ def generate_walker_sats(args: argparse.Namespace, ue_ecef: np.ndarray, ue_up: n
                 t_off_s = k * args.sat_sep_s
                 u_start = u0 + n_mean * (args.t_start_s - t_off_s)
             else:
-                phase_deg = 55.0 + k * (360.0 / max(counts[p], 1)) * 0.12 + args.f_phase * (p * 10.0)
+                phase_deg = 16.0 + k * 16.0 + args.f_phase * (p - 1) * 4.0
                 u_start = u0 + math.radians(phase_deg)
 
             pos0, vel0 = propagate_walker_ecef(0.0, r_sat, n_mean, inc_r, raan_r, u_start)
@@ -817,12 +879,12 @@ def generate_tle_sats(
     if len(selected) > 24:
         raise ValueError("Máximo de 24 satélites suportado pela tabela de sub-redes 10.53.<10*i>.0/24.")
 
-    # Agrupa planos por RAAN arredondada em bins de 20°
+    # Agrupa planos por RAAN arredondada em bins de 15° (separa planos adjacentes a +22°).
     raan_bins: dict[int, int] = {}
     sats: list[dict[str, Any]] = []
     init_pos_map: dict[int, np.ndarray] = {}
     for i, item in enumerate(selected, start=1):
-        rbin = int(round((item["raan_deg"] % 360.0) / 20.0))
+        rbin = int(round((item["raan_deg"] % 360.0) / 15.0))
         if rbin not in raan_bins:
             raan_bins[rbin] = len(raan_bins)
         plane_id = raan_bins[rbin]

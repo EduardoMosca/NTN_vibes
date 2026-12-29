@@ -68,6 +68,7 @@ async def run_updater(
     ws2_url: str | None,
     ws3_url: str | None,
     topology_path: str | None,
+    only_visible: bool,
     satellite_idx: int,
     update_period_s: float,
 ) -> int:
@@ -88,6 +89,8 @@ async def run_updater(
     if topology_path:
         topo = _json.loads(_Path(topology_path).read_text(encoding="utf-8"))
         for sat in topo.get("satellites", []):
+            if only_visible and not sat.get("in_ue_window", True):
+                continue
             idx = int(sat["index"])
             targets.append((str(sat["ws_url"]), None, idx - 1, f"SAT{idx}"))
     else:
@@ -188,6 +191,7 @@ def main() -> int:
     ap.add_argument("--ws2-url", default=None, help="Segundo gNB WebSocket (Marco 4/5/6, ex.: ws://10.99.0.12:8001)")
     ap.add_argument("--ws3-url", default=None, help="Terceiro gNB WebSocket (Marco 6, ex.: ws://10.99.0.13:8001)")
     ap.add_argument("--topology", default=None, help="topology.json N-sat (Marco 7)")
+    ap.add_argument("--only-visible", action="store_true", help="No modo --topology, atualiza SIB19 apenas em satélites com in_ue_window=true")
     ap.add_argument("--satellite-idx", type=int, default=0)
     ap.add_argument("--period-s", type=float, default=5.0)
     args = ap.parse_args()
@@ -199,6 +203,7 @@ def main() -> int:
             args.ws2_url,
             args.ws3_url,
             args.topology,
+            args.only_visible,
             args.satellite_idx,
             args.period_s,
         )
