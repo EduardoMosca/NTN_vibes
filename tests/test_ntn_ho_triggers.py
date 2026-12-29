@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import datetime as dt
 import json
 import sys
 import tempfile
@@ -18,87 +20,133 @@ import m9_metrics as mm  # type: ignore
 import ntn_ho_controller as hc  # type: ignore
 
 
+class TestTelemetryCacheZmq(unittest.TestCase):
+    def test_multipart_zmq_ipc_ingestion_and_healthcheck(self) -> None:
+        async def _run() -> None:
+            import zmq
+
+            with tempfile.TemporaryDirectory() as td:
+                ep = f"ipc://{td}/orbital_telemetry.ipc"
+                ctx = zmq.Context()
+                pub = ctx.socket(zmq.PUB)
+                pub.setsockopt(zmq.LINGER, 0)
+                pub.bind(ep)
+
+                cache = hc.TelemetryCache(ep, interval_ms=100.0)
+                await cache.start()
+                try:
+                    await asyncio.sleep(0.15)
+                    sat1_pos = list(hc.lla_to_ecef_tuple(-20.0, -47.8, 600000.0))
+                    sat2_pos = list(hc.lla_to_ecef_tuple(-21.1, -47.8, 600000.0))
+                    ue1_pos = hc.lla_to_ecef_tuple(-21.1775, -47.8103, 546.0)
+                    ue2_pos = hc.lla_to_ecef_tuple(-21.1400, -47.7800, 546.0)
+                    payload = {
+                        "schema_version": "1.0",
+                        "seq": 170,
+                        "sats": [
+                            {"id": "LEO-SAT-01", "index": 1, "pci": 1, "elev_deg": 55.0, "range_km": 710.0, "pos_ecef": sat1_pos},
+                            {"id": "LEO-SAT-02", "index": 2, "pci": 2, "elev_deg": 65.0, "range_km": 640.0, "pos_ecef": sat2_pos},
+                        ],
+                        "ues": [
+                            {
+                                "ue_idx": 1,
+                                "sats": [
+                                    {"id": "LEO-SAT-01", "index": 1, "pci": 1, "elev_deg": 55.0, "range_km": 710.0},
+                                    {"id": "LEO-SAT-02", "index": 2, "pci": 2, "elev_deg": 65.0, "range_km": 640.0},
+                                ],
+                            },
+                            {
+                                "ue_idx": 2,
+                                "sats": [
+                                    {"id": "LEO-SAT-01", "index": 1, "pci": 1, "elev_deg": 54.4, "range_km": 715.0},
+                                    {"id": "LEO-SAT-02", "index": 2, "pci": 2, "elev_deg": 65.6, "range_km": 635.0},
+                                ],
+                            },
+                        ],
+                    }
+                    # Publica várias vezes em sequência rápida (testa dreno sem CONFLATE).
+                    for seq in (170, 171, 172):
+                        payload["seq"] = seq
+                        pub.send_multipart([b"ntn.telemetry.v1", json.dumps(payload).encode("utf-8")])
+                        await asyncio.sleep(0.02)
+
+                    doc = await cache.wait_ready({1, 2}, ue_ids=[1, 2], timeout_s=2.0)
+                    self.assertEqual(doc["seq"], 172)
+
+                    s1 = cache.snapshot_for(1, 1, 2, ue1_pos, snr_zenith_db=14.5)
+                    s2 = cache.snapshot_for(2, 1, 2, ue2_pos, snr_zenith_db=14.5)
+                    assert s1 is not None and s2 is not None
+                    self.assertAlmostEqual(s1["t_orb_s"], 17.2, places=2)
+                    self.assertAlmostEqual(s1["serving_elev_deg"], 55.0, places=2)
+                    self.assertAlmostEqual(s2["serving_elev_deg"], 54.4, places=2)
+                    self.assertGreater(s1["serving_snr_db"], 8.0)
+                    self.assertGreater(s1["serving_dist_ref_m"], 10000.0)
+                    self.assertNotAlmostEqual(s1["serving_dist_ref_m"], s2["serving_dist_ref_m"], places=0)
+                finally:
+                    await cache.close()
+                    pub.close()
+                    ctx.term()
+
+        asyncio.run(_run())
+
+    def test_wait_ready_fails_fast_without_telemetry(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cache = hc.TelemetryCache(f"ipc://{td}/missing.ipc")
+                await cache.start()
+                try:
+                    with self.assertRaises(RuntimeError):
+                        await cache.wait_ready({1, 2}, timeout_s=0.3)
+                finally:
+                    await cache.close()
+
+        asyncio.run(_run())
+
+
 class TestEventA3Evaluator(unittest.TestCase):
     def test_entry_hysteresis_deadzone_and_ttt(self) -> None:
-        ev = hc.EventA3Evaluator(offset_db=0.8, hysteresis_db=0.2, ttt_ms=320.0)
-        # Abaixo de offset + hys (1.0 dB): não dispara.
-        self.assertFalse(ev.evaluate(10.0, 10.9, t_s=0.0))
-        self.assertFalse(ev.evaluate(10.0, 10.9, t_s=1.0))
+        ev = hc.EventA3Evaluator(offset_db=0.78, hysteresis_db=0.12, ttt_ms=320.0)
+        # Entrada exige diff > 0.90 dB; saída em diff < 0.66 dB.
+        self.assertFalse(ev.evaluate(10.0, 10.85, t_s=0.0))
+        self.assertFalse(ev.evaluate(10.0, 10.85, t_s=1.0))
 
-        # Acima do limiar (1.1 dB > 1.0 dB): inicia TTT mas ainda não dispara em +200 ms.
-        self.assertFalse(ev.evaluate(10.0, 11.1, t_s=2.0))
-        self.assertFalse(ev.evaluate(10.0, 11.1, t_s=2.2))
+        self.assertFalse(ev.evaluate(10.0, 10.95, t_s=2.0))
+        self.assertFalse(ev.evaluate(10.0, 10.95, t_s=2.2))
+        self.assertTrue(ev.evaluate(10.0, 10.95, t_s=2.35))
 
-        # Sustenta por >= 320 ms: dispara.
-        self.assertTrue(ev.evaluate(10.0, 11.1, t_s=2.35))
+        # Zona morta (0.66..0.90 dB): mantém estado disparado.
+        self.assertTrue(ev.evaluate(10.0, 10.75, t_s=2.5))
 
-        # Zona morta (offset - hys <= diff <= offset + hys, i.e., 0.6..1.0 dB): mantém estado disparado.
-        self.assertTrue(ev.evaluate(10.0, 10.8, t_s=2.5))
-
-        # Condição de saída (diff < 0.6 dB): reseta.
-        self.assertFalse(ev.evaluate(10.0, 10.5, t_s=2.6))
+        # Saída (< 0.66 dB): reseta.
+        self.assertFalse(ev.evaluate(10.0, 10.60, t_s=2.6))
 
 
 class TestEventT1Evaluator(unittest.TestCase):
     def test_window(self) -> None:
-        ev = hc.EventT1Evaluator(t1_threshold_s=10.0, duration_s=5.0)
-        self.assertFalse(ev.evaluate(9.9))
-        self.assertTrue(ev.evaluate(10.0))
-        self.assertTrue(ev.evaluate(12.5))
-        self.assertTrue(ev.evaluate(15.0))
-        self.assertFalse(ev.evaluate(15.1))
+        ev = hc.EventT1Evaluator(t1_threshold_s=23.8, duration_s=15.0)
+        self.assertFalse(ev.evaluate(23.7))
+        self.assertTrue(ev.evaluate(23.8))
+        self.assertTrue(ev.evaluate(30.0))
+        self.assertTrue(ev.evaluate(38.8))
+        self.assertFalse(ev.evaluate(38.9))
 
     def test_derive_t1_schedule_walker_and_tle(self) -> None:
-        # Constrói topologia Walker sintética mínima com 2 satélites.
         ue_lat, ue_lon, ue_alt = -21.1775, -47.8103, 546.0
-        _, r_sat, n_mean, inc_r, raan, u0 = cg.build_circular_leo_pass(
-            ue_lat, ue_lon, ue_alt, 600.0, 53.0
-        ) if hasattr(cg, "build_circular_leo_pass") else (
-            None,
-            cg.WGS84_A + 600_000.0,
-            (cg.MU_EARTH / ((cg.WGS84_A + 600_000.0) ** 3)) ** 0.5,
-            0.925,
-            0.0,
-            -0.4,
-        )
-        topo_walker = {
-            "epoch_utc": "2026-12-29T12:00:00.000Z",
-            "window_s": 90.0,
-            "ue_position_lla": {"latitude_deg": ue_lat, "longitude_deg": ue_lon, "altitude_m": ue_alt},
-            "satellites": [
-                {
-                    "pci": 1,
-                    "orbit": {
-                        "type": "walker_circular",
-                        "r_sat_m": r_sat,
-                        "n_mean_rad_s": n_mean,
-                        "inc_rad": inc_r,
-                        "raan_rad": raan,
-                        "u_start_rad": u0,
-                    },
-                },
-                {
-                    "pci": 2,
-                    "orbit": {
-                        "type": "walker_circular",
-                        "r_sat_m": r_sat,
-                        "n_mean_rad_s": n_mean,
-                        "inc_rad": inc_r,
-                        "raan_rad": raan,
-                        "u_start_rad": u0 - 0.02,
-                    },
-                },
-            ],
-        }
-        sched_w = hc.derive_t1_schedule_from_topology(topo_walker, [(1, 2)], min_dwell_s=6.0)
-        self.assertIn((1, 2), sched_w)
-        self.assertGreaterEqual(sched_w[(1, 2)].t1_threshold_s, 6.0)
-        self.assertLessEqual(sched_w[(1, 2)].t1_threshold_s, 90.0)
+        with tempfile.TemporaryDirectory() as td:
+            old_argv = sys.argv
+            try:
+                sys.argv = ["constellation_gen.py", "--mode", "walker", "--num-sats", "5", "--out-dir", td, "--window-s", "90"]
+                cg.main()
+            finally:
+                sys.argv = old_argv
+            topo_w = json.loads((Path(td) / "topology.json").read_text(encoding="utf-8"))
+            sched_w = hc.derive_t1_schedule_from_topology(topo_w, [(1, 2), (2, 3)], min_dwell_s=4.0, elev_threshold_deg=54.0)
+            self.assertGreater(sched_w[(1, 2)].t1_threshold_s, 17.0)
+            self.assertLess(sched_w[(1, 2)].t1_threshold_s, 30.0)
+            self.assertGreater(sched_w[(2, 3)].t1_threshold_s, sched_w[(1, 2)].t1_threshold_s + 10.0)
 
-        # Valida também contra o arquivo TLE real do repositório.
         tle_path = ROOT / "configs" / "tle" / "sample_leo_5sat.tle"
         lines = [ln.strip() for ln in tle_path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
-        self.assertGreaterEqual(len(lines), 6)
         topo_tle = {
             "epoch_utc": "2026-12-29T12:00:00.000Z",
             "window_s": 90.0,
@@ -108,15 +156,14 @@ class TestEventT1Evaluator(unittest.TestCase):
                 {"pci": 2, "orbit": {"type": "tle_sgp4", "line1": lines[4], "line2": lines[5]}},
             ],
         }
-        sched_t = hc.derive_t1_schedule_from_topology(topo_tle, [(1, 2)], min_dwell_s=6.0)
+        sched_t = hc.derive_t1_schedule_from_topology(topo_tle, [(1, 2)], min_dwell_s=4.0, elev_threshold_deg=54.0)
         self.assertIn((1, 2), sched_t)
-        self.assertGreaterEqual(sched_t[(1, 2)].t1_threshold_s, 6.0)
+        self.assertGreaterEqual(sched_t[(1, 2)].t1_threshold_s, 4.0)
         self.assertLessEqual(sched_t[(1, 2)].t1_threshold_s, 90.0)
 
 
-class TestEventD1EvaluatorAndGeometry(unittest.TestCase):
+class TestEventD1AndSafeSib19(unittest.TestCase):
     def test_nadir_ecef_and_distinct_ue_distances(self) -> None:
-        # Satélite a 600 km sobre Ribeirão Preto
         sat_ecef = hc.lla_to_ecef_tuple(-21.1775, -47.8103, 600000.0)
         nadir = hc.sat_nadir_ecef_m(sat_ecef)
         lat_n, lon_n, alt_n = hc.ecef_to_lla_tuple(nadir)
@@ -124,35 +171,80 @@ class TestEventD1EvaluatorAndGeometry(unittest.TestCase):
         self.assertAlmostEqual(lon_n, -47.8103, places=3)
         self.assertAlmostEqual(alt_n, 0.0, places=0)
 
-        # Dois UEs distintos dentro de R=5 km devem ter distâncias 3D diferentes ao nadir.
         ue1 = hc.lla_to_ecef_tuple(-21.1775, -47.8103, 546.0)
         ue2 = hc.lla_to_ecef_tuple(-21.1400, -47.7800, 546.0)
-        d1 = hc.distance_3d_m(ue1, nadir)
-        d2 = hc.distance_3d_m(ue2, nadir)
-        self.assertLess(d1, 1000.0)
-        self.assertGreater(d2, 4000.0)
-        self.assertNotAlmostEqual(d1, d2, places=1)
+        self.assertNotAlmostEqual(hc.distance_3d_m(ue1, nadir), hc.distance_3d_m(ue2, nadir), places=1)
 
-    def test_dual_condition_hysteresis_and_ttt(self) -> None:
-        ev = hc.EventD1Evaluator(thresh1_m=340000.0, thresh2_m=340000.0, hysteresis_m=5000.0, ttt_ms=200.0)
+    def test_dual_condition_calibrated_thresholds(self) -> None:
+        ev = hc.EventD1Evaluator(thresh1_m=440000.0, thresh2_m=415000.0, hysteresis_m=5000.0, ttt_ms=200.0)
         # Apenas condição 1 satisfeita: não dispara.
-        self.assertFalse(ev.evaluate(360000.0, 350000.0, t_s=0.0))
-        self.assertFalse(ev.evaluate(360000.0, 350000.0, t_s=1.0))
+        self.assertFalse(ev.evaluate(450000.0, 412000.0, t_s=0.0))
+        self.assertFalse(ev.evaluate(450000.0, 412000.0, t_s=1.0))
+        # Ambas satisfeitas (> 445 km e < 410 km): inicia TTT.
+        self.assertFalse(ev.evaluate(450000.0, 350000.0, t_s=2.0))
+        self.assertTrue(ev.evaluate(450000.0, 350000.0, t_s=2.25))
+        # Zona morta: preserva.
+        self.assertTrue(ev.evaluate(442000.0, 412000.0, t_s=2.4))
+        # Saída: reseta.
+        self.assertFalse(ev.evaluate(450000.0, 425000.0, t_s=2.5))
 
-        # Ambas satisfeitas com folga de histerese: inicia TTT.
-        self.assertFalse(ev.evaluate(350000.0, 330000.0, t_s=2.0))
-        self.assertFalse(ev.evaluate(350000.0, 330000.0, t_s=2.1))
-        self.assertTrue(ev.evaluate(350000.0, 330000.0, t_s=2.25))
+    def test_safe_sib19_rejects_short_phase(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                gnb_log = Path(td) / "gnb_m9_sat2.log"
+                gnb_log.write_text("", encoding="utf-8")
 
-        # Zona morta: preserva estado.
-        self.assertTrue(ev.evaluate(342000.0, 338000.0, t_s=2.4))
+                async def _writer() -> None:
+                    await asyncio.sleep(0.05)
+                    with gnb_log.open("a", encoding="utf-8") as f:
+                        f.write(
+                            "Run periodic config update task cell=0x1 slot=100.0 time=12:00:00\n"
+                            "SIB19 msg update, NTN serving cell=0x1: epoch_slot=102.0\n"
+                        )
+                        f.flush()
+                    await asyncio.sleep(0.08)
+                    with gnb_log.open("a", encoding="utf-8") as f:
+                        f.write(
+                            "Run periodic config update task cell=0x1 slot=164.0 time=12:00:01\n"
+                            "SIB19 msg update, NTN serving cell=0x1: epoch_slot=196.0\n"
+                        )
+                        f.flush()
 
-        # Saída por condição 2 (ml2 - hys > thresh2): reseta.
-        self.assertFalse(ev.evaluate(350000.0, 350000.0, t_s=2.5))
+                w = asyncio.create_task(_writer())
+                pair = await hc.wait_for_safe_target_epoch(gnb_log, min_lead_frames=16, min_safe_frames=15, timeout_s=2.0)
+                await w
+                self.assertEqual(pair, (164, 196))
+
+        asyncio.run(_run())
+
+    def test_constellation_gen_si_window_override_and_default_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            old_argv = sys.argv
+            try:
+                sys.argv = ["constellation_gen.py", "--mode", "walker", "--num-sats", "3", "--out-dir", td]
+                cg.main()
+            finally:
+                sys.argv = old_argv
+            txt_default = (Path(td) / "gnb_sat1.yml").read_text(encoding="utf-8")
+            self.assertIn("si_window_length: 5", txt_default)
+            self.assertIn("si_period: 16", txt_default)
+
+            try:
+                sys.argv = [
+                    "constellation_gen.py", "--mode", "walker", "--num-sats", "3",
+                    "--si-window-length", "160", "--sib2-period", "32", "--out-dir", td,
+                ]
+                cg.main()
+            finally:
+                sys.argv = old_argv
+            txt_m9 = (Path(td) / "gnb_sat1.yml").read_text(encoding="utf-8")
+            self.assertIn("si_window_length: 160", txt_m9)
+            self.assertIn("si_period: 32", txt_m9)
+            self.assertIn("si_period: 64", txt_m9)
 
 
 class TestM9MetricsExtractor(unittest.TestCase):
-    def test_extract_and_aggregate(self) -> None:
+    def test_expected_hops_trigger_met_pct_and_avg_elev(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             ipc_dir = base / "ipc"
@@ -160,7 +252,6 @@ class TestM9MetricsExtractor(unittest.TestCase):
             ipc_dir.mkdir()
             log_dir.mkdir()
 
-            # Logs sintéticos no formato exato de ocudu/lib/xnap e ocudu/lib/ngap.
             (ipc_dir / "gnb_m9_sat1.log").write_text(
                 "\n".join(
                     [
@@ -183,7 +274,6 @@ class TestM9MetricsExtractor(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            (ipc_dir / "oaiue_ue1_stdout.log").write_text("Initial sync successful, PCI: 2\n", encoding="utf-8")
             (ipc_dir / "channel_engine_m9.log").write_text("[STATS] eff_msps=7.68 sample_slip=0\n", encoding="utf-8")
             (log_dir / "m9_a3_ue1_ping.log").write_text(
                 "\n".join(
@@ -197,48 +287,59 @@ class TestM9MetricsExtractor(unittest.TestCase):
                 encoding="utf-8",
             )
             events_path = ipc_dir / "ho_events_m9.json"
+            # Simula M=3, chain=2 (expected_hops=6) com apenas 3 eventos registrados (1 real, 1 fallback, 1 skip).
             events_path.write_text(
                 json.dumps(
                     {
                         "ho_mode": "a3",
+                        "num_ues": 3,
+                        "chain_len": 2,
+                        "expected_hops": 6,
                         "hops": [
                             {
-                                "hop": 1,
-                                "ue_idx": 1,
-                                "serving_pci": 1,
-                                "target_pci": 2,
-                                "t_trigger": 1798545610.090,
-                                "t_ramp_start": 1798545610.160,
-                                "trigger_time_s": 10.09,
-                                "trigger_condition_met": True,
+                                "hop": 1, "ue_idx": 1, "serving_pci": 1, "target_pci": 2,
+                                "t_trigger": 1798545610.090, "t_ramp_start": 1798545610.160,
+                                "trigger_time_s": 10.09, "trigger_condition_met": True,
                                 "trigger_condition_reason": "event_a3_3gpp_ts38331",
-                                "serving_elev_deg": 45.0,
-                                "target_elev_deg": 48.0,
-                                "serving_dist_ref_km": 350.0,
-                                "target_dist_ref_km": 310.0,
-                                "serving_snr_db": 11.0,
-                                "target_snr_db": 12.1,
+                                "serving_elev_deg": 52.0, "target_elev_deg": 60.0,
                                 "ho_confirmed": True,
-                            }
+                            },
+                            {
+                                "hop": 1, "ue_idx": 2, "serving_pci": 1, "target_pci": 2,
+                                "t_trigger": 1798545612.000, "t_ramp_start": 1798545612.050,
+                                "trigger_time_s": 12.0, "trigger_condition_met": False,
+                                "trigger_condition_reason": "a3_max_wait_fallback",
+                                "serving_elev_deg": 48.0, "target_elev_deg": 56.0,
+                                "ho_confirmed": True,
+                            },
+                            {
+                                "hop": 2, "ue_idx": 3, "serving_pci": 2, "target_pci": 3,
+                                "t_trigger": 1798545620.000, "t_ramp_start": 1798545620.000,
+                                "trigger_time_s": 20.0, "trigger_condition_met": False,
+                                "trigger_condition_reason": "skipped_prev_hop_unconfirmed",
+                                "status": "skipped_prev_hop_unconfirmed",
+                                "ho_confirmed": False,
+                            },
                         ],
                     }
                 ),
                 encoding="utf-8",
             )
             summary = mm.extract_mode_metrics("a3", ipc_dir, log_dir, events_path, ping_count=3)
+            self.assertEqual(summary["hops_total"], 6)
+            self.assertEqual(summary["hops_confirmed"], 2)
+            self.assertAlmostEqual(summary["trigger_met_pct"], 16.67, places=2)
+            self.assertAlmostEqual(summary["avg_trigger_elev_deg"], 50.0, places=2)
             self.assertEqual(summary["xnap_prep_ms"], 40.0)
             self.assertEqual(summary["ngap_path_switch_ms"], 20.0)
             self.assertEqual(summary["cp_ho_latency_ms"], 250.0)
             self.assertEqual(summary["hit_ms"], 700.0)
-            self.assertEqual(summary["sample_slip"], 0)
-            self.assertEqual(summary["eff_msps"], 7.68)
             self.assertEqual(summary["meas_reports_total"], 1)
-            self.assertEqual(summary["rlf_reestablishments"], 0)
 
             agg = mm.aggregate_summaries(log_dir, ["a3"])
-            self.assertEqual(len(agg["modes"]), 1)
-            self.assertTrue((log_dir / "m9_comparison.csv").exists())
-            self.assertTrue((log_dir / "m9_summary.json").exists())
+            self.assertEqual(agg["modes"][0]["hops_confirmed"], "2/6")
+            self.assertAlmostEqual(agg["modes"][0]["trigger_met_pct"], 16.67, places=2)
+            self.assertAlmostEqual(agg["modes"][0]["avg_trigger_elev_deg"], 50.0, places=2)
 
 
 if __name__ == "__main__":

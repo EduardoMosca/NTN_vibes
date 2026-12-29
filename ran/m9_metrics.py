@@ -136,9 +136,20 @@ def extract_mode_metrics(
     ping_count: int,
     ramp_s: float = 0.005,
     gnb_prefix: str = "gnb_m9_sat",
+    expected_hops: int = 0,
 ) -> dict[str, Any]:
     events_doc = json.loads(events_json.read_text(encoding="utf-8")) if events_json.exists() else {}
     hops = events_doc.get("hops", [])
+
+    if expected_hops <= 0:
+        if int(events_doc.get("expected_hops", 0) or 0) > 0:
+            expected_hops = int(events_doc["expected_hops"])
+        elif int(events_doc.get("num_ues", 0) or 0) > 0 and int(events_doc.get("chain_len", 0) or 0) > 0:
+            expected_hops = int(events_doc["num_ues"]) * int(events_doc["chain_len"])
+        else:
+            chain_len = len([x for x in str(events_doc.get("chain", "")).split(",") if x.strip()])
+            ue_ids_ev = sorted({int(h.get("ue_idx", 1)) for h in hops}) or [1]
+            expected_hops = (len(ue_ids_ev) * chain_len) if chain_len > 0 else len(hops)
 
     gnb_cache: dict[int, dict[str, list[float]]] = {}
     meas_reports_total = 0
@@ -154,7 +165,10 @@ def extract_mode_metrics(
     ping_cache: dict[int, list[tuple[float, int, float]]] = {}
     reest_total = 0
     pings_rx_total = 0
+    num_ues_doc = int(events_doc.get("num_ues", 0) or 0)
     ue_ids = sorted({int(h.get("ue_idx", 1)) for h in hops}) or [1]
+    if num_ues_doc > len(ue_ids):
+        ue_ids = list(range(1, num_ues_doc + 1))
     for u in ue_ids:
         p_log = log_dir / f"m9_{ho_mode}_ue{u}_ping.log"
         pings = parse_ping_log(p_log)
@@ -188,7 +202,7 @@ def extract_mode_metrics(
         ngap_ps_ms = round((t_ps_ack - t_ps_req) * 1000.0, 2) if (t_ps_req and t_ps_ack and t_ps_ack >= t_ps_req) else None
         cp_end = t_ue_rel or t_ps_ack or t_ho_ack
         cp_ho_ms = round((cp_end - t_ho_req) * 1000.0, 2) if (t_ho_req and cp_end and cp_end >= t_ho_req) else None
-        hit_ms = compute_hit_ms(ping_cache.get(ue_idx, []), t_tr, t_rp, ramp_s=ramp_s)
+        hit_ms = compute_hit_ms(ping_cache.get(ue_idx, []), t_tr, t_rp, ramp_s=ramp_s) if h.get("status", "") != "skipped_prev_hop_unconfirmed" else None
 
         hop_rows.append(
             {
@@ -198,7 +212,7 @@ def extract_mode_metrics(
                 "serving_pci": src_pci,
                 "target_pci": dst_pci,
                 "trigger_time_s": h.get("trigger_time_s", ""),
-                "trigger_condition_met": h.get("trigger_condition_met", ""),
+                "trigger_condition_met": bool(h.get("trigger_condition_met", False)),
                 "trigger_reason": h.get("trigger_condition_reason", h.get("trigger_reason", "")),
                 "serving_elev_deg": h.get("serving_elev_deg", ""),
                 "target_elev_deg": h.get("target_elev_deg", ""),
@@ -218,11 +232,23 @@ def extract_mode_metrics(
         vals = [float(r[col]) for r in hop_rows if r[col] != ""]
         return round(statistics.fmean(vals), 2) if vals else None
 
+    met_count = sum(
+        1
+        for r in hop_rows
+        if r["trigger_condition_met"] is True and "fallback" not in str(r["trigger_reason"]).lower()
+    )
+    trigger_met_pct = round((met_count / expected_hops) * 100.0, 2) if expected_hops > 0 else 0.0
+    elev_vals = [float(r["serving_elev_deg"]) for r in hop_rows if r["serving_elev_deg"] != "" and float(r["serving_elev_deg"]) > 0.0]
+    avg_trigger_elev_deg = round(statistics.fmean(elev_vals), 2) if elev_vals else None
+
     delivery_pct = round((pings_rx_total / pings_tx_total) * 100.0, 2) if pings_tx_total > 0 else 0.0
     summary = {
         "ho_mode": ho_mode,
-        "hops_total": len(hop_rows),
+        "hops_total": expected_hops,
+        "hops_attempted": len(hop_rows),
         "hops_confirmed": sum(1 for r in hop_rows if r["ho_confirmed"]),
+        "trigger_met_pct": trigger_met_pct,
+        "avg_trigger_elev_deg": avg_trigger_elev_deg,
         "xnap_prep_ms": _mean_col("xnap_prep_ms"),
         "ngap_path_switch_ms": _mean_col("ngap_path_switch_ms"),
         "cp_ho_latency_ms": _mean_col("cp_ho_latency_ms"),
@@ -267,6 +293,8 @@ def aggregate_summaries(log_dir: Path, modes: list[str]) -> dict[str, Any]:
             {
                 "ho_mode": doc.get("ho_mode", mode),
                 "hops_confirmed": f"{doc.get('hops_confirmed', 0)}/{doc.get('hops_total', 0)}",
+                "trigger_met_pct": doc.get("trigger_met_pct"),
+                "avg_trigger_elev_deg": doc.get("avg_trigger_elev_deg"),
                 "xnap_prep_ms": doc.get("xnap_prep_ms"),
                 "ngap_path_switch_ms": doc.get("ngap_path_switch_ms"),
                 "cp_ho_latency_ms": doc.get("cp_ho_latency_ms"),
@@ -285,7 +313,8 @@ def aggregate_summaries(log_dir: Path, modes: list[str]) -> dict[str, Any]:
     (log_dir / "m9_summary.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
     csv_path = log_dir / "m9_comparison.csv"
     fieldnames = [
-        "ho_mode", "hops_confirmed", "xnap_prep_ms", "ngap_path_switch_ms",
+        "ho_mode", "hops_confirmed", "trigger_met_pct", "avg_trigger_elev_deg",
+        "xnap_prep_ms", "ngap_path_switch_ms",
         "cp_ho_latency_ms", "hit_ms", "ping_delivery_pct", "pings_rx", "pings_tx",
         "rlf_reestablishments", "sample_slip", "eff_msps", "meas_reports_total",
     ]
@@ -296,15 +325,16 @@ def aggregate_summaries(log_dir: Path, modes: list[str]) -> dict[str, Any]:
             w.writerow({k: "" if r.get(k) is None else r.get(k) for k in fieldnames})
 
     print(
-        f"{'MODE':<10} {'HOPS':<7} {'XNAP(ms)':<9} {'NGAP(ms)':<9} {'CP(ms)':<9} "
+        f"{'MODE':<10} {'HOPS':<7} {'MET%':<7} {'ELEV°':<7} {'XNAP(ms)':<9} {'NGAP(ms)':<9} {'CP(ms)':<9} "
         f"{'HIT(ms)':<9} {'DELIV%':<8} {'REEST':<6} {'SLIP':<5} {'MSPS':<6} {'MEAS':<5}"
     )
-    print("-" * 92)
+    print("-" * 108)
     for r in rows:
         def _fmt(v: Any) -> str:
             return "-" if v is None else f"{v:.1f}" if isinstance(v, (int, float)) else str(v)
         print(
             f"{str(r['ho_mode']):<10} {str(r['hops_confirmed']):<7} "
+            f"{_fmt(r['trigger_met_pct']):<7} {_fmt(r['avg_trigger_elev_deg']):<7} "
             f"{_fmt(r['xnap_prep_ms']):<9} {_fmt(r['ngap_path_switch_ms']):<9} "
             f"{_fmt(r['cp_ho_latency_ms']):<9} {_fmt(r['hit_ms']):<9} "
             f"{_fmt(r['ping_delivery_pct']):<8} {str(r['rlf_reestablishments']):<6} "
@@ -322,6 +352,7 @@ def main() -> int:
     ap.add_argument("--ping-count", type=int, default=550)
     ap.add_argument("--ramp-s", type=float, default=0.005)
     ap.add_argument("--gnb-prefix", default="gnb_m9_sat")
+    ap.add_argument("--expected-hops", type=int, default=0)
     ap.add_argument("--aggregate", action="store_true")
     ap.add_argument("--modes", default="baseline,a3,t1,d1")
     args = ap.parse_args()
@@ -339,6 +370,7 @@ def main() -> int:
         ping_count=args.ping_count,
         ramp_s=args.ramp_s,
         gnb_prefix=args.gnb_prefix,
+        expected_hops=args.expected_hops,
     )
     print(json.dumps({k: v for k, v in summary.items() if k != "hops"}, indent=2))
     return 0

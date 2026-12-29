@@ -32,12 +32,15 @@ HO_MODE="all"
 BACKEND="opencl"
 
 PING_COUNT="${PING_COUNT:-550}"
-HO_EVENT_TIMEOUT_MS="${HO_EVENT_TIMEOUT_MS:-120}"
+HO_EVENT_TIMEOUT_MS="${HO_EVENT_TIMEOUT_MS:-200}"
+CONFIRM_TIMEOUT_S="${CONFIRM_TIMEOUT_S:-8.0}"
 HO_RAMP_S="${HO_RAMP_S:-0.005}"
 HO_HOP_DELAYS="${HO_HOP_DELAYS:-8,10}"
 UE_STAGGER_S="${UE_STAGGER_S:-2.5}"
-MIN_DWELL_S="${MIN_DWELL_S:-6.0}"
+MIN_DWELL_S="${MIN_DWELL_S:-4.0}"
 MAX_WAIT_S="${MAX_WAIT_S:-28.0}"
+SI_WINDOW_LENGTH="${SI_WINDOW_LENGTH:-160}"
+SIB2_PERIOD="${SIB2_PERIOD:-32}"
 SNR_ZENITH_DB="${SNR_ZENITH_DB:-14.5}"
 NTN_PROFILE="${NTN_PROFILE:-rural}"
 TDL_PROFILE="${TDL_PROFILE:-ntn-tdl-d}"
@@ -151,6 +154,8 @@ run_single_mode() {
     --min-elev-deg "${MIN_ELEV_DEG}"
     --window-s "${WINDOW_S}"
     --validity-dur "${NTN_VALIDITY_DUR}"
+    --si-window-length "${SI_WINDOW_LENGTH}"
+    --sib2-period "${SIB2_PERIOD}"
     --log-prefix gnb_m9_sat
     --ipc-dir "${IPC_DIR}"
     --out-dir /workspace/configs/generated
@@ -172,10 +177,12 @@ run_single_mode() {
     "${CH_IMAGE}" \
     python3 /workspace/ran/constellation_gen.py "${gen_args[@]}"
 
-  local actual_n actual_m ho_chain_idx ho_trig_tpl
+  local actual_n actual_m ho_chain_idx ho_trig_tpl hop_count expected_hops
   actual_n="$(python3 -c "import json; print(json.load(open('${TOPO_JSON}'))['num_sats'])")"
   actual_m="$(python3 -c "import json; print(json.load(open('${UES_JSON}'))['num_ues'])")"
   ho_chain_idx="$(python3 -c "import json; print(','.join(str(x) for x in json.load(open('${HO_PLAN_JSON}'))['ho_chain_indices']))")"
+  hop_count="$(python3 -c "import json; c=json.load(open('${HO_PLAN_JSON}')).get('chain',''); print(len([x for x in c.split(',') if x.strip()]))")"
+  expected_hops=$((actual_m * hop_count))
   ho_trig_tpl="$(python3 -c "
 import json
 p = json.load(open('${HO_PLAN_JSON}'))
@@ -408,7 +415,8 @@ print(m[-1] if m else '0')
       --ue-stagger-s '${UE_STAGGER_S}' \
       --snr-zenith-db '${SNR_ZENITH_DB}' \
       --event-timeout-ms '${HO_EVENT_TIMEOUT_MS}' \
-      --epoch-lead-frames 20 --min-fallback-frames 20 --phase-wait-s 6.0 --epoch-timeout-s 15.0 \
+      --confirm-timeout-s '${CONFIRM_TIMEOUT_S}' \
+      --epoch-lead-frames 16 --min-safe-sib19-frames 15 --epoch-timeout-s 15.0 \
       --plmn 00101 --tac 7 \
       --events-json '${ho_events_json}' \
       > '${ho_log}' 2>&1
@@ -438,6 +446,7 @@ print(m[-1] if m else '0')
     --events-json "${ho_events_json}" \
     --ping-count "${PING_COUNT}" \
     --ramp-s "${HO_RAMP_S}" \
+    --expected-hops "${expected_hops}" \
     --gnb-prefix gnb_m9_sat
 
   return "${ho_rc}"

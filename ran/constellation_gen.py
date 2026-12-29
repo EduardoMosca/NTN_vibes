@@ -373,6 +373,8 @@ def render_ocudu_yaml(
     ipc_dir: str,
     validity_dur: int = 40,
     log_prefix: str = "gnb_m7_sat",
+    si_window_length: int = 5,
+    sib2_period: int = 16,
 ) -> str:
     """Renderiza gnb_sat{i}.yml preservando todos os parâmetros validados de M5/M6."""
     idx = sat["index"]
@@ -525,9 +527,9 @@ cell_cfg:
     ntn_ul_sync_validity_dur: {validity_dur}
     use_state_vector: true
   sib:
-    si_window_length: 5
+    si_window_length: {si_window_length}
     si_sched_info:
-      - si_period: 16
+      - si_period: {sib2_period}
         sib_mapping: 2
       - si_period: 64
         sib_mapping: 19
@@ -941,6 +943,8 @@ def main() -> int:
     ap.add_argument("--window-s", type=float, default=90.0)
     ap.add_argument("--min-elev-deg", type=float, default=10.0)
     ap.add_argument("--validity-dur", type=int, default=40, help="ntn_ul_sync_validity_dur em segundos (enum TS 38.331)")
+    ap.add_argument("--si-window-length", type=int, default=5, help="si_window_length em slots (padrão 5; M9 usa 160 para garantir margem SIB19 >= 16 frames)")
+    ap.add_argument("--sib2-period", type=int, default=16, help="si_period do SIB2 em radio frames (padrão 16; usar 32 com si_window_length=160)")
     ap.add_argument("--ue-lat", type=float, default=DEFAULT_UE_LAT)
     ap.add_argument("--ue-lon", type=float, default=DEFAULT_UE_LON)
     ap.add_argument("--ue-alt", type=float, default=DEFAULT_UE_ALT)
@@ -1057,6 +1061,8 @@ def main() -> int:
                 args.ipc_dir,
                 validity_dur=args.validity_dur,
                 log_prefix=args.log_prefix,
+                si_window_length=args.si_window_length,
+                sib2_period=args.sib2_period,
             ),
             encoding="utf-8",
         )
