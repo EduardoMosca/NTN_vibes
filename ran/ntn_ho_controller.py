@@ -163,7 +163,7 @@ class EventT1Evaluator:
     """3GPP TS 38.331 §5.5.4.15c — Event T1 (janela temporal t1-Threshold + duration)."""
 
     t1_threshold_s: float
-    duration_s: float = 15.0
+    duration_s: float = 45.0
 
     def evaluate(self, t_s: float) -> bool:
         return self.t1_threshold_s <= t_s <= (self.t1_threshold_s + self.duration_s)
@@ -173,8 +173,8 @@ class EventT1Evaluator:
 class EventD1Evaluator:
     """3GPP TS 38.331 §5.5.4.15a — Event D1 (distâncias a pontos de referência nadir)."""
 
-    thresh1_m: float = 440000.0
-    thresh2_m: float = 415000.0
+    thresh1_m: float = 420000.0
+    thresh2_m: float = 600000.0
     hysteresis_m: float = 5000.0
     ttt_ms: float = 200.0
     _enter_start_s: float | None = None
@@ -242,7 +242,7 @@ def derive_t1_schedule_from_topology(
     topology: dict[str, Any],
     hops: list[tuple[int, int]],
     ue_lla: tuple[float, float, float] | None = None,
-    t1_duration_s: float = 15.0,
+    t1_duration_s: float = 45.0,
     min_dwell_s: float = 4.0,
     fallback_step_s: float = 10.0,
     dt_step_s: float = 0.25,
@@ -326,8 +326,8 @@ def derive_t1_schedule_from_topology(
 
 async def wait_for_safe_target_epoch(
     gnb_log: Path,
-    min_lead_frames: int = 16,
-    min_safe_frames: int = 15,
+    min_lead_frames: int = 22,
+    min_safe_frames: int = 22,
     timeout_s: float = 15.0,
 ) -> tuple[int, int] | None:
     """Aguarda um `SIB19 msg update` fresco com margem ESTRITA >= `min_safe_frames` (sem wrap).
@@ -340,7 +340,8 @@ async def wait_for_safe_target_epoch(
     deadline = time.monotonic() + timeout_s
     cur_sfn: int | None = None
     partial = ""
-    warned = False
+    warned_short = False
+    warned_wrap = False
 
     while time.monotonic() < deadline:
         if gnb_log.exists():
@@ -370,18 +371,27 @@ async def wait_for_safe_target_epoch(
                     m_ep = _RE_SIB19_EPOCH.search(line)
                     if m_ep:
                         ep_sfn = int(m_ep.group(1))
-                        phase = (ep_sfn - cur_sfn) % 1024
-                        if ep_sfn >= cur_sfn + required_frames and ep_sfn < 1016:
+                        margin_frames = ep_sfn - cur_sfn
+                        phase_mod = (ep_sfn - cur_sfn) % 1024
+                        if ep_sfn < cur_sfn or ep_sfn >= 1016:
+                            if not warned_wrap:
+                                print(
+                                    f"AVISO: [NTN-HO] SIB19 em {gnb_log.name} próximo do wrap-around SFN "
+                                    f"(cur={cur_sfn}, ep={ep_sfn}, phase=+{phase_mod}); aguardando próximo ciclo sem wrap.",
+                                    flush=True,
+                                )
+                                warned_wrap = True
+                            cur_sfn = None
+                            continue
+                        if margin_frames >= required_frames:
                             return (cur_sfn, ep_sfn)
-                        if ep_sfn >= cur_sfn + min_safe_frames and ep_sfn < 1016:
-                            return (cur_sfn, ep_sfn)
-                        if not warned:
+                        if not warned_short:
                             print(
-                                f"AVISO: [NTN-HO] Fase SIB19 em {gnb_log.name} é +{phase} frames "
-                                f"(< {min_safe_frames}); recusando disparo inseguro e aguardando próximo ciclo limpo.",
+                                f"AVISO: [NTN-HO] Fase SIB19 em {gnb_log.name} é +{margin_frames} frames "
+                                f"(< {required_frames}); recusando disparo inseguro e aguardando próximo ciclo limpo.",
                                 flush=True,
                             )
-                            warned = True
+                            warned_short = True
                         cur_sfn = None
         await asyncio.sleep(0.01)
     return None
@@ -925,8 +935,6 @@ async def run_controller(args: argparse.Namespace) -> int:
                     _record_skip(idx, ue_idx, src_pci, dst_pci, "skipped_rnti_missing")
                     continue
 
-                if u_pos > 0 and args.ue_stagger_s > 0.0:
-                    await asyncio.sleep(args.ue_stagger_s)
                 per_ue_min_wait = min_wait if u_pos == 0 else 0.0
                 cond_met, cond_reason, snap = await wait_for_trigger_condition(
                     ho_mode=args.ho_mode,
@@ -979,7 +987,7 @@ async def run_controller(args: argparse.Namespace) -> int:
                         flush=True,
                     )
 
-                fresh_rnti = ht.find_ue_rnti_from_ue_log(ue_log)
+                fresh_rnti = ht.find_ue_rnti_from_ue_log(ue_log, start_offset=ue_offsets[ue_idx] if idx > 0 else 0)
                 if fresh_rnti is not None and fresh_rnti != rnti:
                     rnti = fresh_rnti
 
@@ -1069,6 +1077,18 @@ async def run_controller(args: argparse.Namespace) -> int:
                 all_events.append(ev)
                 by_ue[str(ue_idx)].append(ev)
                 _persist_events()
+
+                # Espelha ran/ho_trigger.py:721: aguarda stagger somente APÓS confirmação/timeout do UE anterior
+                # para evitar colisão de PRACH/SIB19/PathSwitch no mesmo gNB alvo.
+                if u_pos + 1 < len(ue_ids) and args.ue_stagger_s > 0.0:
+                    print(
+                        f"[NTN-HO] Settle Multi-UE após UE{ue_idx}: aguardando {args.ue_stagger_s:.1f}s "
+                        f"antes de UE{ue_ids[u_pos + 1]}...",
+                        flush=True,
+                    )
+                    await asyncio.sleep(args.ue_stagger_s)
+            if idx + 1 < len(hops):
+                await asyncio.sleep(0.5)
     finally:
         if tel is not None:
             await tel.close()
@@ -1097,13 +1117,13 @@ def main() -> int:
     ap.add_argument("--a3-hyst-db", type=float, default=0.12)
     ap.add_argument("--a3-ttt-ms", type=float, default=320.0)
     ap.add_argument("--t1-elev-threshold-deg", type=float, default=54.0)
-    ap.add_argument("--t1-duration-s", type=float, default=15.0)
-    ap.add_argument("--d1-thresh1-m", type=float, default=440000.0)
-    ap.add_argument("--d1-thresh2-m", type=float, default=415000.0)
+    ap.add_argument("--t1-duration-s", type=float, default=45.0)
+    ap.add_argument("--d1-thresh1-m", type=float, default=420000.0)
+    ap.add_argument("--d1-thresh2-m", type=float, default=600000.0)
     ap.add_argument("--d1-hyst-m", type=float, default=5000.0)
     ap.add_argument("--d1-ttt-ms", type=float, default=200.0)
-    ap.add_argument("--epoch-lead-frames", type=int, default=16)
-    ap.add_argument("--min-safe-sib19-frames", type=int, default=15)
+    ap.add_argument("--epoch-lead-frames", type=int, default=22)
+    ap.add_argument("--min-safe-sib19-frames", type=int, default=22)
     ap.add_argument("--min-fallback-frames", type=int, default=20)
     ap.add_argument("--phase-wait-s", type=float, default=6.0)
     ap.add_argument("--epoch-timeout-s", type=float, default=15.0)

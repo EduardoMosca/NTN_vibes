@@ -39,8 +39,8 @@ HO_HOP_DELAYS="${HO_HOP_DELAYS:-8,10}"
 UE_STAGGER_S="${UE_STAGGER_S:-2.5}"
 MIN_DWELL_S="${MIN_DWELL_S:-4.0}"
 MAX_WAIT_S="${MAX_WAIT_S:-28.0}"
-SI_WINDOW_LENGTH="${SI_WINDOW_LENGTH:-160}"
-SIB2_PERIOD="${SIB2_PERIOD:-32}"
+SI_WINDOW_LENGTH="${SI_WINDOW_LENGTH:-320}"
+SIB2_PERIOD="${SIB2_PERIOD:-64}"
 SNR_ZENITH_DB="${SNR_ZENITH_DB:-14.5}"
 NTN_PROFILE="${NTN_PROFILE:-rural}"
 TDL_PROFILE="${TDL_PROFILE:-ntn-tdl-d}"
@@ -416,7 +416,7 @@ print(m[-1] if m else '0')
       --snr-zenith-db '${SNR_ZENITH_DB}' \
       --event-timeout-ms '${HO_EVENT_TIMEOUT_MS}' \
       --confirm-timeout-s '${CONFIRM_TIMEOUT_S}' \
-      --epoch-lead-frames 16 --min-safe-sib19-frames 15 --epoch-timeout-s 15.0 \
+      --epoch-lead-frames 22 --min-safe-sib19-frames 22 --epoch-timeout-s 15.0 \
       --plmn 00101 --tac 7 \
       --events-json '${ho_events_json}' \
       > '${ho_log}' 2>&1

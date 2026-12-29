@@ -123,12 +123,13 @@ class TestEventA3Evaluator(unittest.TestCase):
 
 class TestEventT1Evaluator(unittest.TestCase):
     def test_window(self) -> None:
-        ev = hc.EventT1Evaluator(t1_threshold_s=23.8, duration_s=15.0)
+        ev = hc.EventT1Evaluator(t1_threshold_s=23.8)
+        self.assertEqual(ev.duration_s, 45.0)
         self.assertFalse(ev.evaluate(23.7))
         self.assertTrue(ev.evaluate(23.8))
-        self.assertTrue(ev.evaluate(30.0))
-        self.assertTrue(ev.evaluate(38.8))
-        self.assertFalse(ev.evaluate(38.9))
+        self.assertTrue(ev.evaluate(45.0))
+        self.assertTrue(ev.evaluate(68.8))
+        self.assertFalse(ev.evaluate(68.9))
 
     def test_derive_t1_schedule_walker_and_tle(self) -> None:
         ue_lat, ue_lon, ue_alt = -21.1775, -47.8103, 546.0
@@ -141,6 +142,8 @@ class TestEventT1Evaluator(unittest.TestCase):
                 sys.argv = old_argv
             topo_w = json.loads((Path(td) / "topology.json").read_text(encoding="utf-8"))
             sched_w = hc.derive_t1_schedule_from_topology(topo_w, [(1, 2), (2, 3)], min_dwell_s=4.0, elev_threshold_deg=54.0)
+            self.assertEqual(sched_w[(1, 2)].duration_s, 45.0)
+            self.assertEqual(sched_w[(2, 3)].duration_s, 45.0)
             self.assertGreater(sched_w[(1, 2)].t1_threshold_s, 17.0)
             self.assertLess(sched_w[(1, 2)].t1_threshold_s, 30.0)
             self.assertGreater(sched_w[(2, 3)].t1_threshold_s, sched_w[(1, 2)].t1_threshold_s + 10.0)
@@ -176,19 +179,25 @@ class TestEventD1AndSafeSib19(unittest.TestCase):
         self.assertNotAlmostEqual(hc.distance_3d_m(ue1, nadir), hc.distance_3d_m(ue2, nadir), places=1)
 
     def test_dual_condition_calibrated_thresholds(self) -> None:
-        ev = hc.EventD1Evaluator(thresh1_m=440000.0, thresh2_m=415000.0, hysteresis_m=5000.0, ttt_ms=200.0)
-        # Apenas condição 1 satisfeita: não dispara.
-        self.assertFalse(ev.evaluate(450000.0, 412000.0, t_s=0.0))
-        self.assertFalse(ev.evaluate(450000.0, 412000.0, t_s=1.0))
-        # Ambas satisfeitas (> 445 km e < 410 km): inicia TTT.
-        self.assertFalse(ev.evaluate(450000.0, 350000.0, t_s=2.0))
-        self.assertTrue(ev.evaluate(450000.0, 350000.0, t_s=2.25))
-        # Zona morta: preserva.
-        self.assertTrue(ev.evaluate(442000.0, 412000.0, t_s=2.4))
-        # Saída: reseta.
-        self.assertFalse(ev.evaluate(450000.0, 425000.0, t_s=2.5))
+        ev = hc.EventD1Evaluator()
+        self.assertEqual(ev.thresh1_m, 420000.0)
+        self.assertEqual(ev.thresh2_m, 600000.0)
+        self.assertEqual(ev.hysteresis_m, 5000.0)
+        # Apenas condição 1 satisfeita (ml2 >= 595 km): não dispara.
+        self.assertFalse(ev.evaluate(430000.0, 598000.0, t_s=0.0))
+        self.assertFalse(ev.evaluate(430000.0, 598000.0, t_s=1.0))
+        # Ambas satisfeitas (> 425 km e < 595 km): inicia TTT.
+        self.assertFalse(ev.evaluate(430000.0, 350000.0, t_s=2.0))
+        self.assertTrue(ev.evaluate(430000.0, 350000.0, t_s=2.25))
+        # Zona morta: preserva estado.
+        self.assertTrue(ev.evaluate(422000.0, 597000.0, t_s=2.4))
+        # Saída por condição 2 (ml2 - hys > 600 km): reseta.
+        self.assertFalse(ev.evaluate(430000.0, 610000.0, t_s=2.5))
 
-    def test_safe_sib19_rejects_short_phase(self) -> None:
+    def test_safe_sib19_rejects_short_phase_and_wrap_accurately(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
                 gnb_log = Path(td) / "gnb_m9_sat2.log"
@@ -199,21 +208,34 @@ class TestEventD1AndSafeSib19(unittest.TestCase):
                     with gnb_log.open("a", encoding="utf-8") as f:
                         f.write(
                             "Run periodic config update task cell=0x1 slot=100.0 time=12:00:00\n"
-                            "SIB19 msg update, NTN serving cell=0x1: epoch_slot=102.0\n"
+                            "SIB19 msg update, NTN serving cell=0x1: epoch_slot=117.0\n"
                         )
                         f.flush()
-                    await asyncio.sleep(0.08)
+                    await asyncio.sleep(0.06)
                     with gnb_log.open("a", encoding="utf-8") as f:
                         f.write(
-                            "Run periodic config update task cell=0x1 slot=164.0 time=12:00:01\n"
+                            "Run periodic config update task cell=0x1 slot=960.0 time=12:00:01\n"
+                            "SIB19 msg update, NTN serving cell=0x1: epoch_slot=6.0\n"
+                        )
+                        f.flush()
+                    await asyncio.sleep(0.06)
+                    with gnb_log.open("a", encoding="utf-8") as f:
+                        f.write(
+                            "Run periodic config update task cell=0x1 slot=164.0 time=12:00:02\n"
                             "SIB19 msg update, NTN serving cell=0x1: epoch_slot=196.0\n"
                         )
                         f.flush()
 
-                w = asyncio.create_task(_writer())
-                pair = await hc.wait_for_safe_target_epoch(gnb_log, min_lead_frames=16, min_safe_frames=15, timeout_s=2.0)
-                await w
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    w = asyncio.create_task(_writer())
+                    pair = await hc.wait_for_safe_target_epoch(gnb_log, min_lead_frames=22, min_safe_frames=22, timeout_s=2.0)
+                    await w
+                out = buf.getvalue()
                 self.assertEqual(pair, (164, 196))
+                self.assertIn("+17 frames (< 22)", out)
+                self.assertIn("wrap-around SFN", out)
+                self.assertNotIn("+70 frames (< 22)", out)
 
         asyncio.run(_run())
 
@@ -232,14 +254,13 @@ class TestEventD1AndSafeSib19(unittest.TestCase):
             try:
                 sys.argv = [
                     "constellation_gen.py", "--mode", "walker", "--num-sats", "3",
-                    "--si-window-length", "160", "--sib2-period", "32", "--out-dir", td,
+                    "--si-window-length", "320", "--sib2-period", "64", "--out-dir", td,
                 ]
                 cg.main()
             finally:
                 sys.argv = old_argv
             txt_m9 = (Path(td) / "gnb_sat1.yml").read_text(encoding="utf-8")
-            self.assertIn("si_window_length: 160", txt_m9)
-            self.assertIn("si_period: 32", txt_m9)
+            self.assertIn("si_window_length: 320", txt_m9)
             self.assertIn("si_period: 64", txt_m9)
 
 
