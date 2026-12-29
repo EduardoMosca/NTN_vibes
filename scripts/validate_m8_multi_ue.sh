@@ -32,7 +32,8 @@ BACKEND="opencl"
 
 PING_COUNT="${PING_COUNT:-550}"
 HO_RAMP_LEAD_MS="${HO_RAMP_LEAD_MS:-50}"
-HO_RAMP_S="${HO_RAMP_S:-0.045}"
+HO_EVENT_TIMEOUT_MS="${HO_EVENT_TIMEOUT_MS:-120}"
+HO_RAMP_S="${HO_RAMP_S:-0.035}"
 HO_HOP_DELAYS="${HO_HOP_DELAYS:-8,10}"
 UE_STAGGER_S="${UE_STAGGER_S:-2.5}"
 SNR_ZENITH_DB="${SNR_ZENITH_DB:-14.5}"
@@ -343,7 +344,7 @@ print(m[-1] if m else '0')
     -v ntn-oai-ran-build:/workspace/openairinterface5g/cmake_targets/ran_build \
     -v "${IPC_DIR}:${IPC_DIR}" \
     "${RAN_IMAGE}" \
-    bash -c "cd /workspace/openairinterface5g/cmake_targets/ran_build/build && ./nr-uesoftmodem \
+    bash -c "cd /workspace/openairinterface5g/cmake_targets/ran_build/build && stdbuf -oL -eL ./nr-uesoftmodem \
       -O /workspace/configs/generated/oaiue_ue${u}.conf \
       --band 256 -C 2185000000 --CO -190000000 -r 25 --numerology 0 --ssb 60 \
       --cont-fo-comp 3 --initial-fo ${u_dop} \
@@ -421,6 +422,7 @@ docker exec ntn-channel bash -c "
     --ue-stagger-s '${UE_STAGGER_S}' \
     --plmn 00101 --tac 7 \
     --ramp-lead-ms '${HO_RAMP_LEAD_MS}' \
+    --event-timeout-ms '${HO_EVENT_TIMEOUT_MS}' \
     --epoch-lead-frames 20 --min-fallback-frames 20 --phase-wait-s 6.0 --epoch-timeout-s 15.0 \
     --events-json '${HO_EVENTS_JSON}' \
     > '${HO_LOG}' 2>&1

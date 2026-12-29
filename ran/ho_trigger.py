@@ -197,6 +197,52 @@ async def wait_for_ue_on_pci(
     return find_ue_rnti_from_ue_log(ue_log, start_offset=min_ue_log_offset)
 
 
+_RE_UE_RECONFIG_SYNC = re.compile(r"Processing\s+reconfigurationWithSync\b", re.IGNORECASE)
+_RE_UE_RECONFIG_COMPLETE = re.compile(r"Generating\s+RRCReconfigurationComplete\b", re.IGNORECASE)
+
+
+async def wait_for_ue_reconfig_event(
+    ue_log: Path,
+    start_offset: int,
+    old_rnti: int,
+    timeout_ms: float = 120.0,
+) -> tuple[float, str]:
+    """Aguarda o OAI UE decodificar RRCReconfiguration/reconfigurationWithSync (polling 2 ms).
+
+    Sinais verificados em `openairinterface5g/openair2/RRC/NR_UE/rrc_UE.c`:
+      - linha 1151: `Processing reconfigurationWithSync` (primário)
+      - linha 2817: `Generating RRCReconfigurationComplete` (backup)
+      - linha 1107: mudança de RNTI para `newUE_Identity` (backup)
+    Retorna `(event_ms, reason)` onde `reason` é `"event=ue_rrc_reconfig"` ou `"fallback"`.
+    """
+    t0 = time.monotonic()
+    timeout_s = max(0.0, timeout_ms / 1000.0)
+    deadline = t0 + timeout_s
+    pos = max(0, start_offset)
+    buf = ""
+
+    while time.monotonic() < deadline:
+        if ue_log.exists():
+            size = ue_log.stat().st_size
+            if size < pos:
+                pos = 0
+                buf = ""
+            if size > pos:
+                with ue_log.open("r", encoding="utf-8", errors="ignore") as f:
+                    f.seek(pos)
+                    buf += f.read()
+                    pos = f.tell()
+                if _RE_UE_RECONFIG_SYNC.search(buf) or _RE_UE_RECONFIG_COMPLETE.search(buf):
+                    return ((time.monotonic() - t0) * 1000.0, "event=ue_rrc_reconfig")
+                for m in _RE_UE_RNTI.findall(buf):
+                    val = int(m, 16)
+                    if val != 0 and val != old_rnti:
+                        return ((time.monotonic() - t0) * 1000.0, "event=ue_rrc_reconfig")
+        await asyncio.sleep(0.002)
+
+    return ((time.monotonic() - t0) * 1000.0, "fallback")
+
+
 async def wait_for_rrc_reconfig_or_lead(
     gnb_src_log: Path | None,
     rnti: int,
@@ -319,6 +365,8 @@ async def execute_one_hop(
     rnti_timeout_s: float,
     trigger_file: Path,
     wait_reconfig: bool = False,
+    event_driven: bool = False,
+    event_timeout_ms: float = 120.0,
 ) -> dict | None:
     if wait_reconfig:
         rnti = await wait_for_rnti_after_reconfig(gnb_log, timeout_s=rnti_timeout_s)
@@ -388,6 +436,7 @@ async def execute_one_hop(
     }
 
     t_trigger = time.time()
+    ue_log_offset = ue_log.stat().st_size if ue_log.exists() else 0
     print(f"[HO-TRIGGER] t={t_trigger:.3f} Enviando para {ws_url}: {json.dumps(cmd)}", flush=True)
     async with websockets.connect(ws_url, ping_interval=None, open_timeout=3) as ws:
         await ws.send(json.dumps(cmd))
@@ -408,7 +457,14 @@ async def execute_one_hop(
         print(f"ERRO: [HO-TRIGGER] OCUDU rejeitou trigger_handover: {reply_obj['error']}", file=sys.stderr, flush=True)
         return None
 
-    await asyncio.sleep(ramp_lead_ms / 1000.0)
+    trigger_reason = "fixed_lead"
+    event_ms = ramp_lead_ms
+    if event_driven:
+        event_ms, trigger_reason = await wait_for_ue_reconfig_event(
+            ue_log, ue_log_offset, old_rnti=rnti, timeout_ms=event_timeout_ms
+        )
+    else:
+        await asyncio.sleep(ramp_lead_ms / 1000.0)
     t_ramp = time.time()
 
     ev = {
@@ -419,7 +475,9 @@ async def execute_one_hop(
         "t_trigger": t_trigger,
         "t_reply": t_reply,
         "t_ramp_start": t_ramp,
-        "ramp_lead_ms": ramp_lead_ms,
+        "ramp_lead_ms": round(event_ms, 1),
+        "event_ms": round(event_ms, 1),
+        "trigger_reason": trigger_reason,
         "target_cur_sfn": target_cur_sfn,
         "target_epoch_sfn": target_epoch_sfn,
         "reply": reply_obj,
@@ -430,7 +488,8 @@ async def execute_one_hop(
     os.replace(tmp_path, trigger_file)
     print(
         f"[HO-TRIGGER] t={t_ramp:.3f} Trigger file criado ({trigger_file}) "
-        f"+{(t_ramp - t_trigger)*1000:.1f} ms após trigger_handover.",
+        f"+{(t_ramp - t_trigger)*1000:.1f} ms após trigger_handover "
+        f"(event_ms={event_ms:.1f} ms, reason={trigger_reason}).",
         flush=True,
     )
     return ev
@@ -595,8 +654,8 @@ async def run_multi_ue(
                 )
                 return 2
 
-            waited_lead_ms = await wait_for_rrc_reconfig_or_lead(
-                gnb_src_log, rnti, gnb_src_offset, args.ramp_lead_ms, air_margin_ms=10.0
+            event_ms, trigger_reason = await wait_for_ue_reconfig_event(
+                ue_log, ue_log_offset, old_rnti=rnti, timeout_ms=args.event_timeout_ms
             )
             t_ramp = time.time()
             trig_path = Path(trig_templates[idx].replace("{ue}", str(ue_idx)))
@@ -610,7 +669,9 @@ async def run_multi_ue(
                 "t_trigger": t_trigger,
                 "t_reply": t_reply,
                 "t_ramp_start": t_ramp,
-                "ramp_lead_ms": round(waited_lead_ms, 1),
+                "ramp_lead_ms": round(event_ms, 1),
+                "event_ms": round(event_ms, 1),
+                "trigger_reason": trigger_reason,
                 "target_cur_sfn": target_cur_sfn,
                 "target_epoch_sfn": target_epoch_sfn,
                 "reply": reply_obj,
@@ -620,7 +681,7 @@ async def run_multi_ue(
             os.replace(tmp_path, trig_path)
             print(
                 f"[HO-TRIGGER] [HOP #{idx + 1} UE{ue_idx}] t={t_ramp:.3f} Trigger criado ({trig_path}) "
-                f"+{(t_ramp - t_trigger)*1000:.1f} ms (lead={waited_lead_ms:.1f} ms)",
+                f"+{(t_ramp - t_trigger)*1000:.1f} ms (event_ms={event_ms:.1f} ms, reason={trigger_reason})",
                 flush=True,
             )
 
@@ -726,6 +787,8 @@ async def run(args: argparse.Namespace) -> int:
                 rnti_timeout_s=args.rnti_timeout_s,
                 trigger_file=trig_files[idx],
                 wait_reconfig=(idx > 0),
+                event_driven=args.event_driven,
+                event_timeout_ms=args.event_timeout_ms,
             )
             if ev is None:
                 return 2
@@ -757,6 +820,8 @@ async def run(args: argparse.Namespace) -> int:
         rnti_timeout_s=args.rnti_timeout_s,
         trigger_file=args.trigger_file,
         wait_reconfig=False,
+        event_driven=args.event_driven,
+        event_timeout_ms=args.event_timeout_ms,
     )
     if ev is None:
         return 2
@@ -796,6 +861,8 @@ def main() -> int:
     ap.add_argument("--ue-logs", default="", help="Mapa ue_idx=log_path, ex.: 1=/tmp/ntn5g/oaiue_ue1_stdout.log,2=...")
     ap.add_argument("--ue-stagger-s", type=float, default=2.5, help="Intervalo entre handovers de UEs consecutivos no mesmo salto (s)")
     ap.add_argument("--trigger-template", default="", help="Lista CSV de templates de trigger com {ue}")
+    ap.add_argument("--event-driven", action="store_true", help="Dispara rampa ao detectar RRCReconfiguration/reconfigurationWithSync no log do UE (sempre ativo em Multi-UE)")
+    ap.add_argument("--event-timeout-ms", type=float, default=120.0, help="Fallback máximo após reply WS aguardando evento do UE (ms)")
     args = ap.parse_args()
     return asyncio.run(run(args))
 
