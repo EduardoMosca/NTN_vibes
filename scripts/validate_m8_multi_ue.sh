@@ -312,16 +312,25 @@ done
 echo "=== [7/8 M8] Iniciando ${ACTUAL_M} containers ntn-oaiue-1..${ACTUAL_M} em paralelo ==="
 UE_LOGS_MAP=""
 for u in $(seq 1 "${ACTUAL_M}"); do
-  u_ip="$(python3 -c "import json; ues=json.load(open('${UES_JSON}'))['ues']; print([x['ip_hint'] for x in ues if x['ue_idx']==${u}][0])")"
+  u_meta="$(python3 -c "
+import json
+ues = json.load(open('${UES_JSON}'))['ues']
+u = [x for x in ues if x['ue_idx']==${u}][0]
+p = u['position0']
+print(f\"{u['ip_hint']}|{u['imsi']}|{p['x']},{p['y']},{p['z']}|{u['zmq_ports']['dl_in']}|{u['zmq_ports']['ul_in']}\")
+")"
+  IFS='|' read -r u_ip u_imsi u_pos u_dl_ep u_ul_ep <<< "${u_meta}"
   u_dop="$(python3 -c "
 import re, pathlib
 txt = pathlib.Path('${TEL_LOG}').read_text(errors='ignore')
 m = re.findall(r'ue${u}_dop=([+-]?[0-9.]+)Hz', txt)
 if not m:
+    m = re.findall(r'\[TEL-M[78][^\n]*doppler_dl=([+-]?[0-9.]+)Hz', txt)
+if not m:
     m = re.findall(r'\[INIT-UE${u}\][^\n]*sat1_doppler_dl=([+-]?[0-9.]+)Hz', txt)
 print(m[-1] if m else '0')
 ")"
-  echo "  [UE${u}-INIT] container=ntn-oaiue-${u} ip=${u_ip} initial_fo=${u_dop} Hz"
+  echo "  [UE${u}-INIT] ctr=ntn-oaiue-${u} conf=oaiue_ue${u}.conf imsi=${u_imsi} ip=${u_ip} pos=(${u_pos}) dl=${u_dl_ep} ul=${u_ul_ep} initial_fo=${u_dop} Hz"
   docker rm -f "ntn-oaiue-${u}" >/dev/null 2>&1 || true
   docker run -d --name "ntn-oaiue-${u}" \
     --network none \
@@ -340,8 +349,8 @@ print(m[-1] if m else '0')
       --cont-fo-comp 3 --initial-fo ${u_dop} \
       --uecap_file /workspace/configs/oai/uecap_ports1.xml \
       --device.name oai_zmqdevif \
-      --zmq.[0].tx_channels ipc://${IPC_DIR}/ue${u}_ul_in.ipc \
-      --zmq.[0].rx_channels ipc://${IPC_DIR}/ue${u}_dl_in.ipc \
+      --zmq.[0].tx_channels ${u_ul_ep} \
+      --zmq.[0].rx_channels ${u_dl_ep} \
       --log_config.global_log_options level,nocolor,time \
       > ${IPC_DIR}/oaiue_ue${u}_stdout.log 2>&1" >/dev/null
   if [[ -n "${UE_LOGS_MAP}" ]]; then UE_LOGS_MAP+=","; fi
@@ -363,10 +372,34 @@ for i in $(seq 1 60); do
   if [[ "${i}" -eq 60 ]]; then
     echo "ERRO: apenas ${attached}/${ACTUAL_M} UEs obtiveram IP em 60s." >&2
     for u in $(seq 1 "${ACTUAL_M}"); do
-      echo "--- oaiue_ue${u}_stdout.log (tail 15) ---" >&2
-      tail -n 15 "${IPC_DIR}/oaiue_ue${u}_stdout.log" 2>/dev/null || true
+      u_ip="$(python3 -c "import json; ues=json.load(open('${UES_JSON}'))['ues']; print([x['ip_hint'] for x in ues if x['ue_idx']==${u}][0])")"
+      echo "=== Diagnóstico UE${u} (esperado ${u_ip}) ===" >&2
+      docker exec "ntn-oaiue-${u}" ip -4 addr show dev oaitun_ue1 2>&1 | head -n 5 >&2 || true
+      grep -E "Initial sync|PBCH|SIB1|SIB19|NACK|freq_offset|timing_advance_ntn|PRACH|RA succeeded|RRC|Registration|PF match|re-establishment" \
+        "${IPC_DIR}/oaiue_ue${u}_stdout.log" 2>/dev/null | tail -n 25 >&2 || true
     done
-    tail -n 15 "${CH_LOG}" >&2 || true
+    echo "=== Diagnóstico gNB1 (PRACH >= 3.0 / RRC / NGAP / UEContext) ===" >&2
+    python3 - <<PY >&2
+import re
+from pathlib import Path
+p = Path("${IPC_DIR}/gnb_m8_sat1.log")
+pat = re.compile(r"detection_metric=([0-9]+(?:\.[0-9]+)?)")
+if p.exists():
+    lines = p.read_text(errors="ignore").splitlines()
+    hits = [l for l in lines if "PRACH:" in l and (m := pat.search(l)) and float(m.group(1)) >= 3.0]
+    ev = [l for l in lines if re.search(r"RRC|NGAP|UEContext|InitialUE|Registration|PUSCH", l) and "PRACH:" not in l]
+    print(f"  PRACH reais (>=3.0): {len(hits)}")
+    for l in hits[-10:]:
+        print("   ", l)
+    for l in ev[-20:]:
+        print("   ", l)
+PY
+    echo "=== Diagnóstico Open5GS AMF ===" >&2
+    docker logs --since "${RUN_START_ISO}" ntn-open5gs 2>&1 | grep -E "gNB|UE|IMSI|SUCI|Registration|PDU|Error|Warning|Reject" | tail -n 25 >&2 || true
+    echo "=== Diagnóstico sib19_updater_m8.log (tail 10) ===" >&2
+    tail -n 10 "${SIB_LOG}" 2>/dev/null >&2 || true
+    echo "=== Diagnóstico channel_engine_m8.log (tail 20) ===" >&2
+    tail -n 20 "${CH_LOG}" 2>/dev/null >&2 || true
     exit 1
   fi
   sleep 1

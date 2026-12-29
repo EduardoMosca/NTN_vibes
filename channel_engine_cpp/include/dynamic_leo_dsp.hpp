@@ -70,9 +70,11 @@ public:
     void set_rng_seed(std::uint32_t seed) { rng_state_ = (seed == 0u) ? 0x9E3779B9u : seed; }
 
     void process(const Cf32* in, Cf32* out, std::size_t count) override;
+    void advance_phase_only(std::size_t count);
     std::size_t delay_samples() const override { return static_cast<std::size_t>(current_.delay_samples + 0.5); }
     double delay_samples_exact() const { return current_.delay_samples; }
     double doppler_hz() const { return current_.doppler_hz; }
+    double phase_rad() const { return phase_rad_; }
     std::size_t sample_slip() const override { return 0; }
 
 private:

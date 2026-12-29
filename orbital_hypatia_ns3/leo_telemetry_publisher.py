@@ -572,7 +572,7 @@ def run_topology_mode(args: argparse.Namespace) -> int:
             elif seq % 10 == 0:
                 s0 = sats_out[0]
                 vis_str = ",".join(f"S{st['index']}:{st['elev_deg']:.1f}°({'V' if st['visible'] else 'R'})" for st in sats_out)
-                if len(ues_out) > 1:
+                if ues_out:
                     ue_dop_str = " ".join(f"ue{u_out['ue_idx']}_dop={u_out['sats'][0]['doppler_dl_hz']:+.1f}Hz" for u_out in ues_out)
                     print(
                         f"[TEL-M8 #{seq:04d}] t=+{t_elapsed:.1f}s sat1_elev={s0['elev_deg']:.2f}deg "

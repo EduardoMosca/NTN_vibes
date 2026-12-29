@@ -159,4 +159,27 @@ void DynamicLeoDsp::process(const Cf32* in, Cf32* out, std::size_t count) {
     }
 }
 
+void DynamicLeoDsp::advance_phase_only(std::size_t count) {
+    if (count == 0) {
+        return;
+    }
+    const double dc = static_cast<double>(count);
+    const double inv_srate = 1.0 / srate_hz_;
+    const double f_step = (ramp_remaining_ > 0) ? doppler_step_ : 0.0;
+    phase_rad_ += kTwoPi * inv_srate * (current_.doppler_hz * dc + 0.5 * f_step * dc * (dc - 1.0));
+    phase_rad_ = std::fmod(phase_rad_, kTwoPi);
+
+    if (ramp_remaining_ > count) {
+        current_.delay_samples += delay_step_ * dc;
+        current_.doppler_hz += doppler_step_ * dc;
+        current_.gain_linear += gain_step_ * static_cast<float>(count);
+        ramp_remaining_ -= count;
+    } else if (ramp_remaining_ > 0) {
+        current_.delay_samples = target_.delay_samples;
+        current_.doppler_hz = target_.doppler_hz;
+        current_.gain_linear = target_.gain_linear;
+        ramp_remaining_ = 0;
+    }
+}
+
 } // namespace ntn

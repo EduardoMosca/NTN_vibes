@@ -32,7 +32,13 @@ public:
     void set_rng_seed(std::uint32_t seed) { rng_seed_ = (seed == 0u) ? 0xA5A55A5Au : seed; }
 
     void process(const Cf32* in, Cf32* out, std::size_t count) override;
+    void enqueue_process(const Cf32* in, Cf32* out, std::size_t count);
+    void wait_process();
+    void advance_phase_only(std::size_t count);
     std::size_t delay_samples() const override { return static_cast<std::size_t>(current_.delay_samples + 0.5); }
+    double delay_samples_exact() const { return current_.delay_samples; }
+    double doppler_hz() const { return current_.doppler_hz; }
+    double phase_rad() const { return phase_rad_; }
     std::size_t sample_slip() const override { return 0; }
     std::string device_name() const { return device_name_; }
 
@@ -54,11 +60,12 @@ private:
     double phase_rad_ = 0.0;
     std::uint32_t rng_seed_ = 0xA5A55A5Au;
     std::string device_name_;
+    bool pending_ = false;
 
 #ifdef NTN_HAS_OPENCL
-    cl_context context_ = nullptr;
+    cl_context context_ = nullptr; // owned by shared runtime singleton
     cl_command_queue queue_ = nullptr;
-    cl_program program_ = nullptr;
+    cl_program program_ = nullptr; // owned by shared runtime singleton
     cl_kernel kernel_ = nullptr;
     cl_mem ring_buf_ = nullptr;
     cl_mem out_buf_ = nullptr;
