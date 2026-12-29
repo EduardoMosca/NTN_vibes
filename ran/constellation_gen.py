@@ -330,7 +330,7 @@ def compute_link_metrics(
     }
 
 
-def tr38821_metadata(altitude_km: float) -> dict[str, Any]:
+def tr38821_metadata(altitude_km: float, validity_dur_s: int = 40) -> dict[str, Any]:
     """Parâmetros de referência 3GPP TR 38.821 / TR 38.811 / Rel-19 (NR_NTN_Ph3)."""
     is_leo1200 = altitude_km >= 900.0
     band_profile = "LEO-1200" if is_leo1200 else "LEO-600"
@@ -340,6 +340,7 @@ def tr38821_metadata(altitude_km: float) -> dict[str, Any]:
         "orbit_profile": band_profile,
         "altitude_km": altitude_km,
         "target_elevation_deg": 30.0,
+        "ntn_ul_sync_validity_dur": validity_dur_s,
         "band": "n256",
         "dl_freq_mhz": 2185.0,
         "ul_freq_mhz": 1995.0,
@@ -370,6 +371,7 @@ def render_ocudu_yaml(
     all_sats_by_idx: dict[int, dict[str, Any]],
     epoch_utc_str: str,
     ipc_dir: str,
+    validity_dur: int = 40,
 ) -> str:
     """Renderiza gnb_sat{i}.yml preservando todos os parâmetros validados de M5/M6."""
     idx = sat["index"]
@@ -519,7 +521,7 @@ cell_cfg:
   ntn:
     satellite_idx: 0
     cell_specific_koffset: 30
-    ntn_ul_sync_validity_dur: 5
+    ntn_ul_sync_validity_dur: {validity_dur}
     use_state_vector: true
   sib:
     si_window_length: 5
@@ -937,12 +939,17 @@ def main() -> int:
     ap.add_argument("--epoch-utc", type=str, default="")
     ap.add_argument("--window-s", type=float, default=90.0)
     ap.add_argument("--min-elev-deg", type=float, default=10.0)
+    ap.add_argument("--validity-dur", type=int, default=40, help="ntn_ul_sync_validity_dur em segundos (enum TS 38.331)")
     ap.add_argument("--ue-lat", type=float, default=DEFAULT_UE_LAT)
     ap.add_argument("--ue-lon", type=float, default=DEFAULT_UE_LON)
     ap.add_argument("--ue-alt", type=float, default=DEFAULT_UE_ALT)
     ap.add_argument("--ipc-dir", type=str, default=DEFAULT_IPC_DIR)
     ap.add_argument("--out-dir", type=Path, default=Path("configs/generated"))
     args = ap.parse_args()
+
+    valid_durs = {5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 120, 180, 240, 900}
+    if args.validity_dur not in valid_durs:
+        ap.error(f"--validity-dur inválido ({args.validity_dur}); use um valor TS 38.331 em {sorted(valid_durs)}")
 
     if args.mode == "tle" and not args.tle_file:
         ap.error("--tle-file é obrigatório quando --mode tle")
@@ -1025,7 +1032,10 @@ def main() -> int:
 
     for s in sats:
         yml_path = out_dir / f"gnb_sat{s['index']}.yml"
-        yml_path.write_text(render_ocudu_yaml(s, all_sats_by_idx, epoch_str, args.ipc_dir), encoding="utf-8")
+        yml_path.write_text(
+            render_ocudu_yaml(s, all_sats_by_idx, epoch_str, args.ipc_dir, validity_dur=args.validity_dur),
+            encoding="utf-8",
+        )
 
     topology = {
         "schema_version": "1.0",
@@ -1039,7 +1049,7 @@ def main() -> int:
             "longitude_deg": args.ue_lon,
             "altitude_m": args.ue_alt,
         },
-        "tr38821_profile": tr38821_metadata(args.altitude_km),
+        "tr38821_profile": tr38821_metadata(args.altitude_km, validity_dur_s=args.validity_dur),
         "feeder_link": {
             "sat_index": gw_sat["index"],
             "sat_id": gw_sat["sat_id"],

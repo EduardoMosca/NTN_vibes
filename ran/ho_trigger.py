@@ -52,19 +52,24 @@ async def wait_for_future_target_epoch(
     gnb2_log: Path,
     min_lead_frames: int,
     timeout_s: float = 15.0,
-    min_fallback_frames: int = 6,
+    min_fallback_frames: int = 20,
+    phase_wait_s: float = 6.0,
 ) -> tuple[int, int] | None:
     """Aguarda um SIB19 msg update fresco no gNB alvo com epoch_slot futuro seguro (sem wrap-around).
 
-    Nota: no OCUDU o timer periódico de SIB19 dispara a cada `si_period_rf * 10 = 640 ms` (64 frames).
-    Em 1.0x tempo real, a fase `(epoch_sfn - cur_sfn) % 64` pode permanecer fixa no valor de boot; se
-    detectarmos fase estável >= `min_fallback_frames` (ex.: +10 frames = 100 ms), retornamos imediatamente
-    para evitar timeout de 15 s. Se < `min_fallback_frames`, esperamos até `min(timeout_s, 4.0)` s por
-    eventual deriva e depois usamos o próximo epoch futuro válido.
+    Verificado em `ocudu/lib/ntn/ntn_configuration_manager_impl.cpp:407,856-865` e
+    `ocudu/lib/du/du_high/du_manager/procedures/du_mac_ntn_param_update_procedure.cpp:66-71`:
+    o `epoch_time` embutido no `HandoverRequestAcknowledge` é atualizado exclusivamente pelo timer
+    periódico do OCUDU a cada `si_period_rf * 10 = 640 ms` (64 frames). Assim, dormir após o log
+    não avança o `epoch_sfn`; por isso, quando `phase < min_lead_frames` (< 20 frames / 200 ms),
+    aguardamos até `min(timeout_s, phase_wait_s)` por eventual deriva cruzando a virada `0 -> +64`.
+    Se o timer permanecer travado na mesma fase curta após `phase_wait_s`, disparamos imediatamente
+    no próximo `SIB19 msg update` fresco futuro (máxima margem possível, sem dormir além do epoch).
     """
     start_pos = gnb2_log.stat().st_size if gnb2_log.exists() else 0
     t_start = time.monotonic()
     deadline = t_start + timeout_s
+    wait_limit = min(timeout_s, max(0.0, phase_wait_s))
     cur_sfn: int | None = None
     partial = ""
     seen_phases: list[int] = []
@@ -100,14 +105,13 @@ async def wait_for_future_target_epoch(
                         ep_sfn = int(m_ep.group(1))
                         phase = (ep_sfn - cur_sfn) % 1024
                         seen_phases.append(phase)
-                        # Aceita apenas par fresco futuro sem wrap-around próximo de 1024 -> 0.
+                        # Aceita imediatamente apenas par fresco com margem >= min_lead_frames (sem wrap-around).
                         if ep_sfn >= cur_sfn + min_lead_frames and ep_sfn < 1016:
                             return (cur_sfn, ep_sfn)
                         if (
-                            len(seen_phases) >= 2
-                            and abs(seen_phases[-1] - seen_phases[-2]) <= 1
-                            and ep_sfn > cur_sfn
+                            ep_sfn > cur_sfn
                             and ep_sfn < 1016
+                            and (phase >= min_fallback_frames or (time.monotonic() - t_start) >= wait_limit)
                         ):
                             if phase >= min_fallback_frames:
                                 print(
@@ -115,21 +119,21 @@ async def wait_for_future_target_epoch(
                                     f"(>= fallback {min_fallback_frames}); disparando alinhado sem aguardar timeout.",
                                     flush=True,
                                 )
-                                return (cur_sfn, ep_sfn)
-                            if (time.monotonic() - t_start) >= min(timeout_s, 4.0):
+                            else:
                                 print(
-                                    f"AVISO: [HO-TRIGGER] Fase fixa SIB19 em {gnb2_log.name} permaneceu em "
-                                    f"+{phase} frames após 4.0s; usando epoch futuro válido ({cur_sfn}->{ep_sfn}).",
+                                    f"AVISO: [HO-TRIGGER] Timer periódico de 640 ms do OCUDU em {gnb2_log.name} "
+                                    f"permaneceu travado em +{phase} frames após {wait_limit:.1f}s; "
+                                    f"disparando no instante exato do update fresco ({cur_sfn}->{ep_sfn}).",
                                     flush=True,
                                 )
-                                return (cur_sfn, ep_sfn)
-                            if not warned_short_phase:
-                                print(
-                                    f"AVISO: [HO-TRIGGER] Fase fixa SIB19 em {gnb2_log.name} é +{phase} frames "
-                                    f"(< fallback {min_fallback_frames}); aguardando até {min(timeout_s, 4.0):.1f}s.",
-                                    flush=True,
-                                )
-                                warned_short_phase = True
+                            return (cur_sfn, ep_sfn)
+                        if not warned_short_phase and ep_sfn > cur_sfn:
+                            print(
+                                f"AVISO: [HO-TRIGGER] Fase SIB19 em {gnb2_log.name} é +{phase} frames "
+                                f"(< {min_lead_frames}); aguardando até {wait_limit:.1f}s por deriva cruzando 0->+64.",
+                                flush=True,
+                            )
+                            warned_short_phase = True
                         cur_sfn = None
         await asyncio.sleep(0.01)
     return None
@@ -210,6 +214,7 @@ async def execute_one_hop(
     epoch_lead_frames: int,
     epoch_timeout_s: float,
     min_fallback_frames: int,
+    phase_wait_s: float,
     rnti_timeout_s: float,
     trigger_file: Path,
     wait_reconfig: bool = False,
@@ -248,6 +253,7 @@ async def execute_one_hop(
             epoch_lead_frames,
             timeout_s=epoch_timeout_s,
             min_fallback_frames=min_fallback_frames,
+            phase_wait_s=phase_wait_s,
         )
         if aligned is not None:
             target_cur_sfn, target_epoch_sfn = aligned
@@ -374,6 +380,7 @@ async def run(args: argparse.Namespace) -> int:
                 epoch_lead_frames=args.epoch_lead_frames,
                 epoch_timeout_s=args.epoch_timeout_s,
                 min_fallback_frames=args.min_fallback_frames,
+                phase_wait_s=args.phase_wait_s,
                 rnti_timeout_s=args.rnti_timeout_s,
                 trigger_file=trig_files[idx],
                 wait_reconfig=(idx > 0),
@@ -403,6 +410,7 @@ async def run(args: argparse.Namespace) -> int:
         epoch_lead_frames=args.epoch_lead_frames,
         epoch_timeout_s=args.epoch_timeout_s,
         min_fallback_frames=args.min_fallback_frames,
+        phase_wait_s=args.phase_wait_s,
         rnti_timeout_s=args.rnti_timeout_s,
         trigger_file=args.trigger_file,
         wait_reconfig=False,
@@ -419,8 +427,9 @@ def main() -> int:
     ap.add_argument("--ws-url", default="ws://10.99.0.11:8001")
     ap.add_argument("--gnb-log", type=Path, default=Path("/tmp/ntn5g/gnb_m5_sat1.log"))
     ap.add_argument("--gnb2-log", default="/tmp/ntn5g/gnb_m5_sat2.log", help="Log do gNB2 alvo (vazio desabilita alinhamento)")
-    ap.add_argument("--epoch-lead-frames", type=int, default=12, help="Folga mínima de frames até epoch_slot do alvo")
-    ap.add_argument("--min-fallback-frames", type=int, default=6, help="Fallback imediato se fase fixa SIB19 estiver travada em >= N frames")
+    ap.add_argument("--epoch-lead-frames", type=int, default=20, help="Folga mínima de frames até epoch_slot do alvo")
+    ap.add_argument("--min-fallback-frames", type=int, default=20, help="Fallback imediato se fase fixa SIB19 estiver em >= N frames")
+    ap.add_argument("--phase-wait-s", type=float, default=6.0, help="Espera máxima por deriva 0->+64 antes de usar update fresco com fase curta (s)")
     ap.add_argument("--epoch-timeout-s", type=float, default=15.0, help="Timeout aguardando SIB19 futuro válido no alvo (s)")
     ap.add_argument("--ue-log", type=Path, default=Path("/tmp/ntn5g/oaiue_stdout.log"))
     ap.add_argument("--serving-pci", type=int, default=1)

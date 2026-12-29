@@ -31,6 +31,7 @@ SNR_ZENITH_DB="${SNR_ZENITH_DB:-14.5}"
 NTN_PROFILE="${NTN_PROFILE:-rural}"
 TDL_PROFILE="${TDL_PROFILE:-ntn-tdl-d}"
 TA_MARGIN_US="${TA_MARGIN_US:-1.5}"
+NTN_VALIDITY_DUR="${NTN_VALIDITY_DUR:-40}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -157,7 +158,7 @@ if ! docker run --rm "${NS3_IMAGE}" --help 2>&1 | grep -q -- "--topology"; then
 fi
 
 echo "=== [1/7 M7] Gerando constelação (${CONST_MODE}) em configs/generated/ ==="
-GEN_ARGS=(--mode "${CONST_MODE}" --min-elev-deg "${MIN_ELEV_DEG}" --window-s "${WINDOW_S}" --ipc-dir "${IPC_DIR}" --out-dir /workspace/configs/generated)
+GEN_ARGS=(--mode "${CONST_MODE}" --min-elev-deg "${MIN_ELEV_DEG}" --window-s "${WINDOW_S}" --validity-dur "${NTN_VALIDITY_DUR}" --ipc-dir "${IPC_DIR}" --out-dir /workspace/configs/generated)
 if [[ "${CONST_MODE}" == "walker" ]]; then
   GEN_ARGS+=(--num-sats "${NUM_SATS}" --planes "${PLANES}" --altitude-km "${ALTITUDE_KM}" --inclination-deg "${INCLINATION_DEG}")
 else
@@ -308,7 +309,7 @@ docker exec -d ntn-channel bash -c "
     --telemetry ipc://${IPC_DIR}/orbital_telemetry.ipc \
     --topology /workspace/configs/generated/topology.json \
     --only-visible \
-    --satellite-idx 0 --period-s 3.0 > ${SIB_LOG} 2>&1
+    --satellite-idx 0 --period-s 5.0 > ${SIB_LOG} 2>&1
 "
 for i in $(seq 1 20); do
   if grep -q "\[SIB19 SAT1 #001\]" "${SIB_LOG}" 2>/dev/null; then
@@ -381,7 +382,7 @@ docker exec ntn-channel bash -c "
     --ue-log '${IPC_DIR}/oaiue_stdout.log' \
     --plmn 00101 --tac 7 \
     --ramp-lead-ms '${HO_RAMP_LEAD_MS}' \
-    --epoch-lead-frames 12 --epoch-timeout-s 15.0 \
+    --epoch-lead-frames 20 --min-fallback-frames 20 --phase-wait-s 6.0 --epoch-timeout-s 15.0 \
     --events-json '${HO_EVENTS_JSON}' \
     > '${HO_LOG}' 2>&1
 " &
