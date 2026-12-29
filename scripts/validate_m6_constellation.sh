@@ -86,7 +86,11 @@ HO_PID=""
 
 consolidate_m6_results() {
   echo "--- Resultado do HO Trigger (Cadeia 1->2->3) ---"
-  cat "${HO_LOG}" || true
+  if [[ -f "${HO_LOG}" ]]; then
+    cat "${HO_LOG}"
+  else
+    echo "ERRO: ${HO_LOG} não encontrado (ho_trigger.py não iniciou ou falhou antes de abrir o log)." >&2
+  fi
   echo "--- Resumo ping 10 Hz ---"
   tail -n 5 "${PING_LOG}" || true
   echo "--- Eventos XnAP / Handover (gNB1 PCI=1) ---"
@@ -500,23 +504,29 @@ print(m[-1] if m else '0')
   docker exec ntn-oaiue ip route replace 10.53.1.0/24 dev oaitun_ue1
 
   echo "=== [7/7 Docker] Executando ping 10 Hz (${PING_COUNT} x 0.1 s) + cadeia HO 1->2 (${HO1_DELAY_S}s) e 2->3 (${HO2_DELAY_S}s) ==="
-  docker exec -d ntn-channel bash -c "
-    python3 /workspace/ran/ho_trigger.py \
-      --chain 1->2,2->3 \
-      --ws-urls 1=ws://10.99.0.11:8001,2=ws://10.99.0.12:8001,3=ws://10.99.0.13:8001 \
-      --gnb-logs 1=${IPC_DIR}/gnb_m6_sat1.log,2=${IPC_DIR}/gnb_m6_sat2.log,3=${IPC_DIR}/gnb_m6_sat3.log \
-      --ue-log ${IPC_DIR}/oaiue_stdout.log \
+  local ho_rc=0
+  docker exec ntn-channel bash -c "
+    python3 -u /workspace/ran/ho_trigger.py \
+      --chain '1->2,2->3' \
+      --ws-urls '1=ws://10.99.0.11:8001,2=ws://10.99.0.12:8001,3=ws://10.99.0.13:8001' \
+      --gnb-logs '1=${IPC_DIR}/gnb_m6_sat1.log,2=${IPC_DIR}/gnb_m6_sat2.log,3=${IPC_DIR}/gnb_m6_sat3.log' \
+      --ue-log '${IPC_DIR}/oaiue_stdout.log' \
       --plmn 00101 --tac 7 \
-      --hop-delays ${HO1_DELAY_S},${HO2_DELAY_S} --ramp-lead-ms ${HO_RAMP_LEAD_MS} \
+      --hop-delays '${HO1_DELAY_S},${HO2_DELAY_S}' --ramp-lead-ms '${HO_RAMP_LEAD_MS}' \
       --epoch-lead-frames 12 --epoch-timeout-s 15.0 \
-      --trigger-files ${HO_TRIG_FILE1},${HO_TRIG_FILE2} \
-      --events-json ${HO_EVENTS_JSON} \
-      > ${HO_LOG} 2>&1
-  "
+      --trigger-files '${HO_TRIG_FILE1},${HO_TRIG_FILE2}' \
+      --events-json '${HO_EVENTS_JSON}' \
+      > '${HO_LOG}' 2>&1
+  " &
+  local d_ho_pid=$!
 
   docker exec ntn-oaiue env LC_ALL=C ping -D -I oaitun_ue1 -i 0.1 -c "${PING_COUNT}" 10.53.1.2 > "${PING_LOG}" 2>&1 || true
-  sleep 1
+  wait "${d_ho_pid}" || ho_rc=$?
+  if [[ "${ho_rc}" -ne 0 ]]; then
+    echo "AVISO: ho_trigger.py encerrou com código de saída ${ho_rc} (veja ${HO_LOG})." >&2
+  fi
   consolidate_m6_results
+  return "${ho_rc}"
 }
 
 if [[ "${MODE}" == "docker" ]]; then
