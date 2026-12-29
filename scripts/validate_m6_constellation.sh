@@ -302,9 +302,16 @@ run_docker_mode() {
   docker run --rm --name ntn-clean-ipc -v "${IPC_DIR}:${IPC_DIR}" "${d_ch_img}" \
     rm -f "${IPC_DIR}"/*.ipc "${IPC_DIR}"/*.log "${IPC_DIR}"/*.csv "${IPC_DIR}"/*.json "${IPC_DIR}"/ho_ramp_start* "${IPC_DIR}"/*_rt.yml
 
-  if [[ ! -x "${PROJECT_ROOT}/build/channel_engine_cpp_docker/channel_engine" ]]; then
+  mkdir -p "${LOG_DIR}" "${IPC_DIR}"
+  chmod 0777 "${LOG_DIR}" "${IPC_DIR}" 2>/dev/null || true
+
+  if ! docker run --rm --name ntn-ch-check -v ntn-build:/workspace/build "${d_ch_img}" \
+      test -x /workspace/build/channel_engine_cpp_docker/channel_engine; then
     echo "=== [Prep Docker] Compilando channel_engine_cpp em ${d_ch_img} ==="
-    docker run --rm --name ntn-ch-build -v "${PROJECT_ROOT}:/workspace" "${d_ch_img}" \
+    docker run --rm --name ntn-ch-build \
+      -v "${PROJECT_ROOT}:/workspace" \
+      -v ntn-build:/workspace/build \
+      "${d_ch_img}" \
       bash -euo pipefail -c "
         cmake -S /workspace/channel_engine_cpp -B /workspace/build/channel_engine_cpp_docker -G Ninja \
           -DCMAKE_BUILD_TYPE=Release -DENABLE_OPENCL=ON -DENABLE_NATIVE_ARCH=ON -DBUILD_TESTING=OFF
@@ -332,6 +339,7 @@ run_docker_mode() {
     -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     --network ntn-mgmt --ip 10.99.0.2 \
     -v "${PROJECT_ROOT}:/workspace" \
+    -v ntn-build:/workspace/build \
     -v "${IPC_DIR}:${IPC_DIR}" \
     "${d_ch_img}" sleep infinity >/dev/null
 
@@ -459,6 +467,8 @@ print(m[-1] if m else '0')
     --sysctl net.ipv4.conf.all.rp_filter=0 \
     --sysctl net.ipv4.conf.default.rp_filter=0 \
     -v "${PROJECT_ROOT}:/workspace" \
+    -v ntn-build:/workspace/build \
+    -v ntn-oai-ran-build:/workspace/openairinterface5g/cmake_targets/ran_build \
     -v "${IPC_DIR}:${IPC_DIR}" \
     "${d_ran_img}" \
     bash -c "cd /workspace/openairinterface5g/cmake_targets/ran_build/build && ./nr-uesoftmodem \

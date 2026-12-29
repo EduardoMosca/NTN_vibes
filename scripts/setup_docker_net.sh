@@ -153,9 +153,15 @@ build_ran() {
     build_images
   fi
   local jobs="${JOBS:-$(nproc)}"
+  mkdir -p "${PROJECT_ROOT}/build" \
+    "${PROJECT_ROOT}/openairinterface5g/cmake_targets/ran_build" \
+    "${PROJECT_ROOT}/openairinterface5g/cmake_targets/log"
   echo "=== [Docker] Compilando OCUDU gNB + OAI UE dentro de ${RAN_IMAGE} (-j ${jobs}, -DMARCH=native) ==="
   docker run --rm --name ntn-ran-build \
     -v "${PROJECT_ROOT}:/workspace" \
+    -v ntn-build:/workspace/build \
+    -v ntn-oai-ran-build:/workspace/openairinterface5g/cmake_targets/ran_build \
+    -v ntn-oai-log:/workspace/openairinterface5g/cmake_targets/log \
     "${RAN_IMAGE}" \
     bash -c "JOBS=${jobs} /workspace/scripts/build_ran_in_podman.sh all"
 }
@@ -303,6 +309,7 @@ start_standby_sats() {
       -e NUM_SATS="${NUM_SATS}" \
       -e UNDERLAY_PREFIX="${UNDERLAY_PREFIX}" \
       -v "${PROJECT_ROOT}:/workspace" \
+      -v ntn-build:/workspace/build \
       -v "${IPC_DIR}:${IPC_DIR}" \
       -v "${PROJECT_ROOT}/docker/sat_vxlan_init.sh:/usr/local/bin/sat_vxlan_init.sh:ro" \
       --entrypoint /usr/local/bin/sat_vxlan_init.sh \

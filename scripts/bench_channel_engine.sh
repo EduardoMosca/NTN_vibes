@@ -120,6 +120,10 @@ if [[ -n "${NTN_CH_CPUS:-}" ]]; then
   CPU_ARGS=(--cpuset-cpus="${NTN_CH_CPUS}")
 fi
 
+# Garante permissão de escrita em logs/ sob Docker userns-remap
+mkdir -p "${PROJECT_ROOT}/logs"
+chmod 0777 "${PROJECT_ROOT}/logs" 2>/dev/null || true
+
 docker rm -f ntn-bench >/dev/null 2>&1 || true
 
 echo "=== [Docker Bench 2b] Compilando e testando channel_engine_cpp em ${CHANNEL_IMAGE} (GPU + AVX-512) ==="
@@ -129,6 +133,7 @@ docker run --rm --name ntn-bench \
   -e NVIDIA_VISIBLE_DEVICES=all \
   -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
   -v "${PROJECT_ROOT}:/workspace" \
+  -v ntn-build:/workspace/build \
   "${CHANNEL_IMAGE}" \
   bash -euo pipefail -c "
     echo '--- CPU ---'
