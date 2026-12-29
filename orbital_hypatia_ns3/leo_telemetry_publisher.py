@@ -231,6 +231,18 @@ def run_topology_mode(args: argparse.Namespace) -> int:
     isl_links = topo.get("isl_links", [])
     feeder_cfg = topo.get("feeder_link", {})
     feeder_sat_idx = int(feeder_cfg.get("sat_index", sats_cfg[-1]["index"]))
+    gw_pos_ecef_cfg = feeder_cfg.get("gw_position_ecef")
+    gw_pos_lla_cfg = feeder_cfg.get("gw_position_lla")
+    if isinstance(gw_pos_ecef_cfg, (list, tuple)) and len(gw_pos_ecef_cfg) == 3:
+        gw_ecef = np.array([float(gw_pos_ecef_cfg[0]), float(gw_pos_ecef_cfg[1]), float(gw_pos_ecef_cfg[2])], dtype=np.float64)
+    elif isinstance(gw_pos_lla_cfg, dict):
+        gw_ecef = lla_to_ecef(
+            float(gw_pos_lla_cfg.get("latitude_deg", ue_lat)),
+            float(gw_pos_lla_cfg.get("longitude_deg", ue_lon)),
+            float(gw_pos_lla_cfg.get("altitude_m", 0.0)),
+        )
+    else:
+        gw_ecef = ue_ecef
     topo_epoch_str = str(topo.get("epoch_utc", "")).replace("Z", "+00:00")
     base_epoch = (
         dt.datetime.fromisoformat(topo_epoch_str).astimezone(dt.timezone.utc)
@@ -362,8 +374,8 @@ def run_topology_mode(args: argparse.Namespace) -> int:
                 link_delays.append(
                     {"u": u, "v": v, "distance_km": round(dist_m / 1000.0, 3), "delay_ms": round(d_ms, 3)}
                 )
-            feeder_dist_m = float(np.linalg.norm(pos_map[feeder_sat_idx] - ue_ecef))
-            feeder_ms = max(2.0, (feeder_dist_m / C_LIGHT) * 1.0e3)
+            feeder_dist_m = float(np.linalg.norm(pos_map[feeder_sat_idx] - gw_ecef))
+            feeder_ms = max(1.5, (feeder_dist_m / C_LIGHT) * 1.0e3)
 
             if args.isl_delays_out:
                 tmp_d = args.isl_delays_out.with_suffix(".tmp")
@@ -429,8 +441,13 @@ def run_topology_mode(args: argparse.Namespace) -> int:
                         flush=True,
                     )
             elif seq % 10 == 0:
+                s0 = sats_out[0]
                 vis_str = ",".join(f"S{st['index']}:{st['elev_deg']:.1f}°({'V' if st['visible'] else 'R'})" for st in sats_out)
-                print(f"[TEL-M7 #{seq:04d}] t=+{t_elapsed:.1f}s {vis_str} feeder={feeder_ms:.2f}ms", flush=True)
+                print(
+                    f"[TEL-M7 #{seq:04d}] t=+{t_elapsed:.1f}s sat1_elev={s0['elev_deg']:.2f}deg "
+                    f"doppler_dl={s0['doppler_dl_hz']:+.1f}Hz {vis_str} feeder={feeder_ms:.2f}ms",
+                    flush=True,
+                )
 
             seq += 1
             sleep_s = (t_wall0 + seq * dt_s) - time.monotonic()

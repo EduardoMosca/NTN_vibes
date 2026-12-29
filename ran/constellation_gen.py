@@ -72,6 +72,31 @@ def ecef_up_vector(lat_deg: float, lon_deg: float) -> np.ndarray:
     )
 
 
+def ecef_to_lla(pos_ecef: np.ndarray) -> tuple[float, float, float]:
+    """Converte posição ECEF (m) em (lat_deg, lon_deg, alt_m) via método de Bowring/WGS-84."""
+    x, y, z = float(pos_ecef[0]), float(pos_ecef[1]), float(pos_ecef[2])
+    lon = math.atan2(y, x)
+    p = math.hypot(x, y)
+    b = WGS84_A * (1.0 - WGS84_F)
+    ep2 = (WGS84_A * WGS84_A - b * b) / (b * b)
+    if p < 1e-6:
+        lat = math.copysign(math.pi / 2.0, z)
+        alt = abs(z) - b
+        return math.degrees(lat), math.degrees(lon), alt
+    theta = math.atan2(z * WGS84_A, p * b)
+    st, ct = math.sin(theta), math.cos(theta)
+    lat = math.atan2(z + ep2 * b * st * st * st, p - WGS84_E2 * WGS84_A * ct * ct * ct)
+    for _ in range(4):
+        sin_lat = math.sin(lat)
+        n_val = WGS84_A / math.sqrt(1.0 - WGS84_E2 * sin_lat * sin_lat)
+        alt = p / max(math.cos(lat), 1e-12) - n_val
+        lat = math.atan2(z, p * (1.0 - WGS84_E2 * n_val / (n_val + alt)))
+    sin_lat = math.sin(lat)
+    n_val = WGS84_A / math.sqrt(1.0 - WGS84_E2 * sin_lat * sin_lat)
+    alt = p / max(math.cos(lat), 1e-12) - n_val
+    return math.degrees(lat), math.degrees(lon), alt
+
+
 def utc_to_jd(ts: dt.datetime) -> tuple[float, float]:
     """Converte datetime UTC em (jd, fr) julianos."""
     ts = ts.astimezone(dt.timezone.utc)
@@ -896,10 +921,38 @@ def main() -> int:
     for s in sats:
         s["xnap_peers"] = sorted(xnap_adj[s["index"]])
 
-    # Escolhe satélite gateway preferencialmente entre os relays (força rota multi-hop ISL real)
+    # Escolhe satélite gateway preferencialmente entre os relays (força rota multi-hop ISL real).
+    # Se o satélite gateway não tiver visada do UE (elev < 10°), posiciona um NTN-GW regional
+    # sob a pegada do satélite no ponto médio da janela (evita atraso não-físico atravessando a Terra).
     gw_sat = relay_sats[-1] if relay_sats else sats[-1]
-    gw_dist_m = float(np.linalg.norm(init_pos_map[gw_sat["index"]] - ue_ecef))
-    feeder_delay_ms = max(2.0, (gw_dist_m / C_LIGHT) * 1.0e3)
+    gw_pos0 = init_pos_map[gw_sat["index"]]
+    gw_ep0 = gw_sat["init_ephemeris_ecef"]
+    gw_vel0 = np.array([gw_ep0["vel_x_mps"], gw_ep0["vel_y_mps"], gw_ep0["vel_z_mps"]], dtype=np.float64)
+    gw_init_lm = compute_link_metrics(gw_pos0, gw_vel0, ue_ecef, ue_up)
+    if gw_init_lm["elevation_deg"] >= 10.0:
+        gw_lat, gw_lon, gw_alt = float(args.ue_lat), float(args.ue_lon), float(args.ue_alt)
+        gw_ecef = ue_ecef
+        colocated_with_ue = True
+    else:
+        t_mid = min(40.0, 0.45 * float(args.window_s))
+        orb = gw_sat["orbit"]
+        if orb["type"] == "tle_sgp4":
+            gw_pos_mid, _ = propagate_tle_ecef(orb["line1"], orb["line2"], epoch_utc + dt.timedelta(seconds=t_mid))
+        else:
+            gw_pos_mid, _ = propagate_walker_ecef(
+                t_mid,
+                float(orb["r_sat_m"]),
+                float(orb["n_mean_rad_s"]),
+                float(orb["inc_rad"]),
+                float(orb["raan_rad"]),
+                float(orb["u_start_rad"]),
+            )
+        gw_lat, gw_lon, _ = ecef_to_lla(gw_pos_mid)
+        gw_alt = 0.0
+        gw_ecef = lla_to_ecef(gw_lat, gw_lon, gw_alt)
+        colocated_with_ue = False
+    gw_dist_m = float(np.linalg.norm(gw_pos0 - gw_ecef))
+    feeder_delay_ms = max(1.5, (gw_dist_m / C_LIGHT) * 1.0e3)
 
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -928,6 +981,13 @@ def main() -> int:
         "feeder_link": {
             "sat_index": gw_sat["index"],
             "sat_id": gw_sat["sat_id"],
+            "colocated_with_ue": colocated_with_ue,
+            "gw_position_lla": {
+                "latitude_deg": round(gw_lat, 6),
+                "longitude_deg": round(gw_lon, 6),
+                "altitude_m": round(gw_alt, 3),
+            },
+            "gw_position_ecef": [round(float(gw_ecef[0]), 3), round(float(gw_ecef[1]), 3), round(float(gw_ecef[2]), 3)],
             "init_distance_km": round(gw_dist_m / 1000.0, 3),
             "init_delay_ms": round(feeder_delay_ms, 3),
             "subnet": "10.61.0.0/30",

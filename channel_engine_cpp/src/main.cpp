@@ -783,7 +783,8 @@ int main(int argc, char** argv) {
                                 const int avail = std::min(n_sats, static_cast<int>(tel.sats.size()));
                                 for (int s = 0; s < avail; ++s) {
                                     const auto& st = tel.sats[static_cast<std::size_t>(s)];
-                                    apply_sat(s, true, st.visible, st.elev_deg, st.range_km * 1000.0,
+                                    const int target_idx = (st.index >= 1 && st.index <= n_sats) ? (st.index - 1) : s;
+                                    apply_sat(target_idx, true, st.visible, st.elev_deg, st.range_km * 1000.0,
                                               st.delay_us, st.doppler_dl_hz);
                                 }
                                 if (!cfg.ho_gain_profile) {
@@ -1039,13 +1040,24 @@ int main(int argc, char** argv) {
                             const auto nominal_ramp = static_cast<std::size_t>(cfg.srate_hz * 0.1);
                             bool present = false;
                             double elev = 90.0, range = cfg.link_budget.altitude_m, delay_us = 0.0, dop_hz = 0.0;
-                            if (!tel.sats.empty() && si < tel.sats.size()) {
-                                const auto& st = tel.sats[si];
-                                present = st.visible;
-                                elev = st.elev_deg;
-                                range = st.range_km * 1000.0;
-                                delay_us = st.delay_us;
-                                dop_hz = st.doppler_ul_hz;
+                            if (!tel.sats.empty()) {
+                                const ntn::SatTelemetry* match = nullptr;
+                                for (const auto& cand : tel.sats) {
+                                    if (cand.index == sat_idx) {
+                                        match = &cand;
+                                        break;
+                                    }
+                                }
+                                if (!match && si < tel.sats.size()) {
+                                    match = &tel.sats[si];
+                                }
+                                if (match) {
+                                    present = match->visible;
+                                    elev = match->elev_deg;
+                                    range = match->range_km * 1000.0;
+                                    delay_us = match->delay_us;
+                                    dop_hz = match->doppler_ul_hz;
+                                }
                             } else if (sat_idx == 1) {
                                 present = true; elev = tel.elevation_deg; range = tel.slant_range_m;
                                 delay_us = tel.one_way_delay_us; dop_hz = tel.doppler_ul_hz;

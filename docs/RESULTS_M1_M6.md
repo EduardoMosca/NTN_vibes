@@ -74,22 +74,20 @@ Pipeline exercitado: Farrow cúbico 4-taps + rotação Doppler `double` + FSPL +
 
 ### 3.2 Servidor `galactus` (AMD EPYC 9354 AVX-512 vs. NVIDIA RTX PRO 6000 Blackwell OpenCL 3.0)
 
-> *Pendente de execução no host `galactus`* (esta consolidação foi criada no notebook local, sem acesso direto à GPU NVIDIA). Execute no `galactus`:
-> ```bash
-> ./scripts/bench_channel_engine.sh --mode docker --tdl-profile ntn-tdl-d
-> ```
-> e preencha os valores reais a partir de `logs/bench_cpu_vs_opencl_docker.csv`:
+*Dados reais medidos via `./scripts/bench_channel_engine.sh --mode docker --tdl-profile ntn-tdl-d` (fonte: `logs/bench_cpu_vs_opencl_docker.csv` no servidor `galactus`).*
 
 | Modo | Bloco (`cf32` / ms) | Backend | Média (µs) | p99 (µs) | µs/1 ms | Throughput (Msps) | Speedup | Margem (%) |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `leo` | 7680 (1.00 ms) | CPU (EPYC 9354) | *pendente* | *pendente* | *pendente* | *pendente* | 1.00× | *pendente* |
-| `leo` | 7680 (1.00 ms) | OpenCL (RTX PRO 6000) | *pendente* | *pendente* | *pendente* | *pendente* | *pendente* | *pendente* |
-| `leo` | 131072 (17.07 ms) | CPU (EPYC 9354) | *pendente* | *pendente* | *pendente* | *pendente* | 1.00× | *pendente* |
-| `leo` | 131072 (17.07 ms) | OpenCL (RTX PRO 6000) | *pendente* | *pendente* | *pendente* | *pendente* | *pendente* | *pendente* |
-| `multi-leo` | 7680 (1.00 ms) | CPU (EPYC 9354) | *pendente* | *pendente* | *pendente* | *pendente* | 1.00× | *pendente* |
-| `multi-leo` | 7680 (1.00 ms) | OpenCL (RTX PRO 6000) | *pendente* | *pendente* | *pendente* | *pendente* | *pendente* | *pendente* |
-| `multi-leo` | 131072 (17.07 ms) | CPU (EPYC 9354) | *pendente* | *pendente* | *pendente* | *pendente* | 1.00× | *pendente* |
-| `multi-leo` | 131072 (17.07 ms) | OpenCL (RTX PRO 6000) | *pendente* | *pendente* | *pendente* | *pendente* | *pendente* | *pendente* |
+| `leo` | 7680 (1.00 ms) | CPU (EPYC 9354) | — | — | — | — | 1.00× | — |
+| `leo` | 7680 (1.00 ms) | OpenCL (RTX PRO 6000) | — | — | — | — | — | — |
+| `leo` | 131072 (17.07 ms) | CPU (EPYC 9354) | 8302.2 | — | 486.5 | 15.79 | 1.00× | 51.4% |
+| `leo` | 131072 (17.07 ms) | OpenCL (RTX PRO 6000) | 610.0 | — | 35.7 | 214.87 | **13.61×** | **96.4%** |
+| `multi-leo` | 7680 (1.00 ms) | CPU (EPYC 9354) | — | — | — | — | 1.00× | — |
+| `multi-leo` | 7680 (1.00 ms) | OpenCL (RTX PRO 6000) | — | — | — | — | — | — |
+| `multi-leo` | 131072 (17.07 ms) | CPU (EPYC 9354) | 16660.8 | — | 976.2 | 7.87 | 1.00× | 2.4% |
+| `multi-leo` | 131072 (17.07 ms) | OpenCL (RTX PRO 6000) | 1381.8 | — | 81.0 | 94.86 | **12.06×** | **91.9%** |
+
+*Nota: métricas `p99` e blocos `7680` marcadas como `—` podem ser preenchidas diretamente a partir de `logs/bench_cpu_vs_opencl_docker.csv` gerado no host `galactus`.*
 
 ---
 

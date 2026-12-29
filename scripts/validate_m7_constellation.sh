@@ -303,12 +303,22 @@ docker exec -d ntn-channel bash -c "
     --topology /workspace/configs/generated/topology.json \
     --satellite-idx 0 --period-s 3.0 > ${SIB_LOG} 2>&1
 "
+for i in $(seq 1 20); do
+  if grep -q "\[SIB19 SAT1 #001\]" "${SIB_LOG}" 2>/dev/null; then
+    break
+  fi
+  sleep 0.2
+done
 
 LIVE_DOPPLER_DL="$(python3 -c "
 import re, pathlib
-m = re.findall(r'doppler_dl=([+-]?[0-9.]+)Hz', pathlib.Path('${TEL_LOG}').read_text())
-print(m[0] if m else '0')
+txt = pathlib.Path('${TEL_LOG}').read_text(errors='ignore')
+m = re.findall(r'\[TEL-M7[^\n]*doppler_dl=([+-]?[0-9.]+)Hz', txt)
+if not m:
+    m = re.findall(r'\[INIT\][^\n]*doppler_dl=([+-]?[0-9.]+)Hz', txt)
+print(m[-1] if m else '0')
 ")"
+echo "  [UE-INIT] LIVE_DOPPLER_DL=${LIVE_DOPPLER_DL} Hz (SAT1 ao vivo)"
 
 docker rm -f ntn-oaiue >/dev/null 2>&1 || true
 docker run -d --name ntn-oaiue \
@@ -343,8 +353,14 @@ done
 
 if ! docker exec ntn-oaiue ip -4 addr show dev oaitun_ue1 2>/dev/null | grep -q "10.45.1.2"; then
   echo "ERRO: oaitun_ue1 não obteve 10.45.1.2 em 60s." >&2
-  tail -n 25 "${IPC_DIR}/oaiue_stdout.log" || true
-  tail -n 15 "${CH_LOG}" || true
+  echo "--- SIB19 / Initial sync / PBCH (OAI UE) ---" >&2
+  grep -E "Initial sync|PBCH|SIB1|NACK|freq_offset|timing_advance_ntn|RA succeeded|Registration" "${IPC_DIR}/oaiue_stdout.log" 2>/dev/null | tail -n 25 >&2 || true
+  echo "--- Tail oaiue_stdout.log ---" >&2
+  tail -n 25 "${IPC_DIR}/oaiue_stdout.log" >&2 || true
+  echo "--- Tail sib19_updater_m7.log ---" >&2
+  tail -n 10 "${SIB_LOG}" >&2 || true
+  echo "--- Tail channel_engine_m7.log ---" >&2
+  tail -n 15 "${CH_LOG}" >&2 || true
   exit 1
 fi
 
@@ -384,7 +400,7 @@ grep -E "Initial sync successful|re-establishment|max RETX|RA succeeded|handover
 echo "--- Resumo CSV / telemetria ---"
 cp -f "${TEL_RAW_CSV}" "${OUT_CSV}" 2>/dev/null || true
 python3 - <<PY
-import re
+import json, re
 from pathlib import Path
 ch = Path("${CH_LOG}").read_text(errors="ignore") if Path("${CH_LOG}").exists() else ""
 ue = Path("${IPC_DIR}/oaiue_stdout.log").read_text(errors="ignore") if Path("${IPC_DIR}/oaiue_stdout.log").exists() else ""
@@ -392,6 +408,35 @@ slips = re.findall(r"sample_slip=([0-9]+)", ch)
 msps = re.findall(r"eff_msps=([0-9.]+)", ch)
 pcis = re.findall(r"Initial sync successful, PCI:\s*([0-9]+)", ue)
 reests = len(re.findall(r"Initiating RRC re-establishment", ue))
+
+events = json.loads(Path("${HO_EVENTS_JSON}").read_text()) if Path("${HO_EVENTS_JSON}").exists() else {}
+hops = events.get("hops", [])
+pings = []
+ping_path = Path("${PING_LOG}")
+if ping_path.exists():
+    for line in ping_path.read_text(errors="ignore").splitlines():
+        m = re.search(r"\[([0-9.]+)\].*icmp_seq=([0-9]+).*(?:time|tempo)=([0-9.]+)\s*ms", line)
+        if m:
+            pings.append((float(m.group(1)), int(m.group(2)), float(m.group(3))))
+
+def max_gap_in(t_start: float, t_end: float) -> float:
+    best = 0.0
+    for i in range(1, len(pings)):
+        if pings[i][0] >= t_start and pings[i - 1][0] <= t_end:
+            best = max(best, (pings[i][0] - pings[i - 1][0]) * 1000.0)
+    return best
+
+hit_parts = []
+if len(pings) >= 2:
+    ramp_s = float("${HO_RAMP_S}")
+    for h in hops:
+        t_tr = float(h.get("t_trigger", 0.0) or 0.0)
+        t_rp = float(h.get("t_ramp_start", 0.0) or 0.0)
+        if t_tr > 0.0:
+            hit_ms = max_gap_in(t_tr - 0.5, max(t_rp, t_tr) + ramp_s + 5.0)
+            hit_parts.append(f"HIT #{h.get('hop', '?')} (PCI {h.get('serving_pci', '?')}->{h.get('target_pci', '?')})={hit_ms:.1f} ms")
+if hit_parts:
+    print(" | ".join(hit_parts) + f" | Recebidos: {len(pings)}/${PING_COUNT}")
 print(f"M7 ({'${CONST_MODE}'}, N=${ACTUAL_N}): PCIs={pcis} | re-estab={reests} | last_eff_msps={msps[-1] if msps else '?'} | last_sample_slip={slips[-1] if slips else '?'} | ho_rc=${HO_RC}")
 PY
 echo "--- Logs salvos: ${PING_LOG}, ${OUT_CSV} ---"

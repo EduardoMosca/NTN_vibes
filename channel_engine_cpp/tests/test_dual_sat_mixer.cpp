@@ -276,3 +276,63 @@ TEST(DualSatMixerTest, N5ConstellationDynamicMaskingAndSatsArray) {
         EXPECT_NEAR(v.imag(), 0.15f * 0.4f + 0.85f * 0.2f, 1e-6f);
     }
 }
+
+TEST(DualSatMixerTest, FullTopologyPayloadParsingAndN5Parity) {
+    // Formato JSON completo emitido por run_topology_mode() com serving_satellite,
+    // neighbor_satellites e sats[] contendo pos_ecef/vel_ecef aninhados.
+    const std::string json = R"({
+      "schema_version": "1.0",
+      "seq": 12,
+      "timestamp_utc": "2026-12-29T15:00:00.000Z",
+      "epoch_ms": 1798556400000,
+      "simulation_mode": "LEO-CONSTELLATION",
+      "ue_position_lla": {"latitude_deg": -21.1775, "longitude_deg": -47.8103, "altitude_m": 546.0},
+      "serving_satellite": {
+        "sat_id": "LEO-SAT-01",
+        "norad_id": 99001,
+        "gnb_ws_endpoint": "ws://10.99.0.11:8001",
+        "ephemeris_ecef": {"pos_x_m": 4542269.6, "pos_y_m": -4757085.1, "pos_z_m": -2330734.6, "vel_x_mps": 4484.9, "vel_y_mps": 1596.1, "vel_z_mps": 5482.8},
+        "link_metrics": {"slant_range_m": 649000.0, "elevation_deg": 66.99, "radial_velocity_mps": 2574.0, "one_way_delay_us": 2164.0, "doppler_shift_dl_hz": -18749.5, "doppler_shift_ul_hz": -17119.2, "fspl_dl_db": 155.47, "atmospheric_loss_db": 0.043, "channel_profile": "NTN-TDL-D", "isl_delay_ms": 12.5}
+      },
+      "neighbor_satellites": [
+        {"sat_id": "LEO-SAT-02", "gnb_ws_endpoint": "ws://10.99.0.12:8001", "ephemeris_ecef": {"pos_x_m": 4500000.0, "pos_y_m": -4700000.0, "pos_z_m": -2400000.0, "vel_x_mps": 4400.0, "vel_y_mps": 1500.0, "vel_z_mps": 5500.0}, "elevation_deg": 76.15, "slant_range_m": 618000.0, "one_way_delay_us": 2063.0, "doppler_shift_dl_hz": -11414.0, "doppler_shift_ul_hz": -10421.0, "fspl_dl_db": 155.05},
+        {"sat_id": "LEO-SAT-03", "gnb_ws_endpoint": "ws://10.99.0.13:8001", "ephemeris_ecef": {"pos_x_m": 4450000.0, "pos_y_m": -4650000.0, "pos_z_m": -2450000.0, "vel_x_mps": 4300.0, "vel_y_mps": 1400.0, "vel_z_mps": 5550.0}, "elevation_deg": 85.92, "slant_range_m": 603500.0, "one_way_delay_us": 2013.0, "doppler_shift_dl_hz": -3230.0, "doppler_shift_ul_hz": -2949.0, "fspl_dl_db": 154.84}
+      ],
+      "sats": [
+        {"id": "LEO-SAT-01", "index": 1, "pci": 1, "elev_deg": 66.99, "range_km": 649.0, "delay_us": 2164.0, "doppler_dl_hz": -18749.5, "doppler_ul_hz": -17119.2, "fspl_dl_db": 155.47, "pos_ecef": [4542269.6, -4757085.1, -2330734.6], "vel_ecef": [4484.9, 1596.1, 5482.8], "visible": true},
+        {"id": "LEO-SAT-02", "index": 2, "pci": 2, "elev_deg": 76.15, "range_km": 618.0, "delay_us": 2063.0, "doppler_dl_hz": -11414.0, "doppler_ul_hz": -10421.0, "fspl_dl_db": 155.05, "pos_ecef": [4500000.0, -4700000.0, -2400000.0], "vel_ecef": [4400.0, 1500.0, 5500.0], "visible": true},
+        {"id": "LEO-SAT-03", "index": 3, "pci": 3, "elev_deg": 85.92, "range_km": 603.5, "delay_us": 2013.0, "doppler_dl_hz": -3230.0, "doppler_ul_hz": -2949.0, "fspl_dl_db": 154.84, "pos_ecef": [4450000.0, -4650000.0, -2450000.0], "vel_ecef": [4300.0, 1400.0, 5550.0], "visible": true},
+        {"id": "LEO-SAT-04", "index": 4, "pci": 4, "elev_deg": -80.59, "range_km": 13100.0, "delay_us": 43697.0, "doppler_dl_hz": 1200.0, "doppler_ul_hz": 1095.0, "fspl_dl_db": 181.55, "pos_ecef": [-4200000.0, 4800000.0, 2600000.0], "vel_ecef": [-3900.0, -1400.0, -5600.0], "visible": false},
+        {"id": "LEO-SAT-05", "index": 5, "pci": 5, "elev_deg": -76.24, "range_km": 13094.1, "delay_us": 43677.0, "doppler_dl_hz": 980.0, "doppler_ul_hz": 895.0, "fspl_dl_db": 181.54, "pos_ecef": [-4100000.0, 4700000.0, 2700000.0], "vel_ecef": [-3800.0, -1350.0, -5650.0], "visible": false}
+      ]
+    })";
+    ntn::TelemetrySample tel;
+    ASSERT_TRUE(ntn::parse_telemetry_json(json, tel));
+    EXPECT_EQ(tel.seq, 12u);
+    ASSERT_EQ(tel.sats.size(), 5u);
+    EXPECT_NEAR(tel.sats[0].doppler_dl_hz, -18749.5, 1e-3);
+    EXPECT_NEAR(tel.sats[1].delay_us, 2063.0, 1e-3);
+    EXPECT_NEAR(tel.sats[2].doppler_ul_hz, -2949.0, 1e-3);
+    EXPECT_FALSE(tel.sats[3].visible);
+    EXPECT_FALSE(tel.sats[4].visible);
+
+    // Paridade numérica exata (<= 1e-6) entre mix_tri_sat_dl (3 sats) e mix_nsat_dl (5 sats c/ 2 relays mascarados).
+    constexpr std::size_t kN = 256;
+    std::vector<ntn::Cf32> s1(kN), s2(kN), s3(kN), r4(kN, {99.0f, -99.0f}), r5(kN, {-77.0f, 77.0f});
+    for (std::size_t i = 0; i < kN; ++i) {
+        const float f = static_cast<float>(i) * 0.01f;
+        s1[i] = {std::cos(f), std::sin(f)};
+        s2[i] = {0.5f * std::cos(2.0f * f), -0.5f * std::sin(2.0f * f)};
+        s3[i] = {-0.3f * std::sin(3.0f * f), 0.7f * std::cos(3.0f * f)};
+    }
+    const std::vector<int> chain = {0, 1, 2};
+    const auto wn = ntn::compute_nsat_ho_weights(5, chain, 1, 0.10, 0.25);
+    std::vector<ntn::Cf32> out3(kN), out5(kN);
+    ntn::mix_tri_sat_dl(s1.data(), s2.data(), s3.data(), out3.data(), kN, {wn[0], wn[1], wn[2]});
+    std::vector<const ntn::Cf32*> ptrs = {s1.data(), s2.data(), s3.data(), r4.data(), r5.data()};
+    ntn::mix_nsat_dl(ptrs, wn, out5.data(), kN);
+    for (std::size_t i = 0; i < kN; ++i) {
+        EXPECT_NEAR(out5[i].real(), out3[i].real(), 1e-6f);
+        EXPECT_NEAR(out5[i].imag(), out3[i].imag(), 1e-6f);
+    }
+}
