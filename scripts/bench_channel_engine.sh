@@ -104,7 +104,7 @@ fi
 
 if ! docker image inspect "${CHANNEL_IMAGE}" >/dev/null 2>&1; then
   echo "=== [Docker] Construindo imagem ${CHANNEL_IMAGE} ==="
-  docker build --network="${DOCKER_BUILD_NET:-host}" -t "${CHANNEL_IMAGE}" -f "${PROJECT_ROOT}/docker/Dockerfile.channel" "${PROJECT_ROOT}/docker"
+  DOCKER_BUILDKIT=0 docker build --network="${DOCKER_BUILD_NET:-host}" -t "${CHANNEL_IMAGE}" -f "${PROJECT_ROOT}/docker/Dockerfile.channel" "${PROJECT_ROOT}/docker"
 fi
 
 # Resolve caminho de saída dentro de /workspace quando relativo ou sob PROJECT_ROOT
