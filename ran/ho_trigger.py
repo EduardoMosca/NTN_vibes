@@ -192,7 +192,52 @@ async def wait_for_ue_on_pci(
             if gnb_log is None and pat_sync.search(txt) and rnti is not None:
                 return rnti
         await asyncio.sleep(0.05)
+    if gnb_log is not None:
+        return None
     return find_ue_rnti_from_ue_log(ue_log, start_offset=min_ue_log_offset)
+
+
+async def wait_for_rrc_reconfig_or_lead(
+    gnb_src_log: Path | None,
+    rnti: int,
+    start_offset: int,
+    ramp_lead_ms: float,
+    air_margin_ms: float = 10.0,
+) -> float:
+    """Aguarda `DCCH DL rrcReconfiguration` no gNB origem (polling 2 ms) com teto em `ramp_lead_ms`.
+
+    Se a mensagem aparecer antes do teto, aguarda `min(air_margin_ms, restante)` para garantir
+    entrega DL sobre o ar antes de iniciar a rampa RF; retorna o tempo efetivo esperado (ms).
+    """
+    t0 = time.monotonic()
+    lead_s = max(0.0, ramp_lead_ms / 1000.0)
+    deadline = t0 + lead_s
+    if gnb_src_log is None or not gnb_src_log.exists() or lead_s <= 0.0:
+        if lead_s > 0.0:
+            await asyncio.sleep(lead_s)
+        return (time.monotonic() - t0) * 1000.0
+
+    pat = re.compile(rf"c-rnti=0x0*{rnti:x}:\s*DCCH DL rrcReconfiguration\b", re.IGNORECASE)
+    pos = start_offset
+    buf = ""
+    while time.monotonic() < deadline:
+        size = gnb_src_log.stat().st_size
+        if size < pos:
+            pos = 0
+            buf = ""
+        if size > pos:
+            with gnb_src_log.open("r", encoding="utf-8", errors="ignore") as f:
+                f.seek(pos)
+                buf += f.read()
+                pos = f.tell()
+            if pat.search(buf):
+                rem_s = max(0.0, deadline - time.monotonic())
+                wait_s = min(max(0.0, air_margin_ms / 1000.0), rem_s)
+                if wait_s > 0.0:
+                    await asyncio.sleep(wait_s)
+                return (time.monotonic() - t0) * 1000.0
+        await asyncio.sleep(0.002)
+    return (time.monotonic() - t0) * 1000.0
 
 
 def find_rnti(gnb_log: Path, ue_log: Path) -> int | None:
@@ -415,6 +460,9 @@ async def run_multi_ue(
     by_ue: dict[str, list[dict]] = {str(u): [] for u in ue_ids}
     ue_offsets: dict[int, int] = {u: 0 for u in ue_ids}
     ue_rntis: dict[int, int | None] = {u: None for u in ue_ids}
+    ue_serving_pci: dict[int, int] = {u: hops[0][0] for u in ue_ids}
+    ue_prev_rnti: dict[int, int | None] = {u: None for u in ue_ids}
+    ue_confirmed_on_serving: dict[int, bool] = {u: True for u in ue_ids}
 
     for idx, (src_pci, dst_pci) in enumerate(hops):
         delay_s = hop_delays[idx] if idx < len(hop_delays) else args.delay_s
@@ -427,6 +475,7 @@ async def run_multi_ue(
 
         for u_pos, ue_idx in enumerate(ue_ids):
             ue_log = ue_log_map[ue_idx]
+            gnb_src_log = log_map.get(src_pci)
             if idx == 0:
                 deadline = time.monotonic() + args.rnti_timeout_s
                 rnti = None
@@ -436,13 +485,31 @@ async def run_multi_ue(
                         break
                     await asyncio.sleep(0.1)
             else:
-                rnti = await wait_for_ue_on_pci(
-                    ue_log, log_map.get(src_pci), src_pci,
-                    min_ue_log_offset=ue_offsets[ue_idx],
-                    timeout_s=args.rnti_timeout_s,
-                )
+                if not ue_confirmed_on_serving[ue_idx] or ue_serving_pci[ue_idx] != src_pci:
+                    print(
+                        f"ERRO: [HO-TRIGGER] UE{ue_idx} não concluiu o salto anterior para PCI={src_pci} "
+                        f"(serving_atual={ue_serving_pci[ue_idx]}, confirmado={ue_confirmed_on_serving[ue_idx]}); "
+                        f"abortando salto #{idx + 1} para evitar C-RNTI obsoleto.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 2
+                rnti = ue_rntis[ue_idx]
                 if rnti is None:
-                    rnti = find_ue_rnti_from_ue_log(ue_log)
+                    rnti = await wait_for_ue_on_pci(
+                        ue_log, gnb_src_log, src_pci,
+                        min_ue_log_offset=ue_offsets[ue_idx],
+                        timeout_s=args.rnti_timeout_s,
+                    )
+                if rnti is None or not _gnb_confirmed_rnti(gnb_src_log, rnti):
+                    print(
+                        f"ERRO: [HO-TRIGGER] UE{ue_idx} C-RNTI={f'0x{rnti:04x}' if rnti else 'None'} "
+                        f"não está confirmado em PCI={src_pci} ({gnb_src_log}); "
+                        f"abortando salto #{idx + 1} para evitar C-RNTI obsoleto.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 2
 
             if rnti is None or rnti == 0:
                 print(
@@ -489,6 +556,7 @@ async def run_multi_ue(
                 rnti = fresh_rnti
 
             ue_log_offset = ue_log.stat().st_size if ue_log.exists() else 0
+            gnb_src_offset = gnb_src_log.stat().st_size if (gnb_src_log is not None and gnb_src_log.exists()) else 0
             ws_url = ws_map[src_pci]
             cmd = {
                 "cmd": "trigger_handover",
@@ -527,7 +595,9 @@ async def run_multi_ue(
                 )
                 return 2
 
-            await asyncio.sleep(args.ramp_lead_ms / 1000.0)
+            waited_lead_ms = await wait_for_rrc_reconfig_or_lead(
+                gnb_src_log, rnti, gnb_src_offset, args.ramp_lead_ms, air_margin_ms=10.0
+            )
             t_ramp = time.time()
             trig_path = Path(trig_templates[idx].replace("{ue}", str(ue_idx)))
             ev = {
@@ -540,7 +610,7 @@ async def run_multi_ue(
                 "t_trigger": t_trigger,
                 "t_reply": t_reply,
                 "t_ramp_start": t_ramp,
-                "ramp_lead_ms": args.ramp_lead_ms,
+                "ramp_lead_ms": round(waited_lead_ms, 1),
                 "target_cur_sfn": target_cur_sfn,
                 "target_epoch_sfn": target_epoch_sfn,
                 "reply": reply_obj,
@@ -550,18 +620,31 @@ async def run_multi_ue(
             os.replace(tmp_path, trig_path)
             print(
                 f"[HO-TRIGGER] [HOP #{idx + 1} UE{ue_idx}] t={t_ramp:.3f} Trigger criado ({trig_path}) "
-                f"+{(t_ramp - t_trigger)*1000:.1f} ms",
+                f"+{(t_ramp - t_trigger)*1000:.1f} ms (lead={waited_lead_ms:.1f} ms)",
                 flush=True,
             )
 
             ue_offsets[ue_idx] = ue_log_offset
+            ue_prev_rnti[ue_idx] = rnti
             new_rnti = await wait_for_ue_on_pci(
                 ue_log, gnb2_log, dst_pci, min_ue_log_offset=ue_log_offset, timeout_s=6.0
             )
-            ue_rntis[ue_idx] = new_rnti
             if new_rnti is not None:
+                ue_rntis[ue_idx] = new_rnti
+                ue_serving_pci[ue_idx] = dst_pci
+                ue_confirmed_on_serving[ue_idx] = True
                 ev["target_rnti"] = new_rnti
                 ev["target_rnti_hex"] = f"0x{new_rnti:04x}"
+                ev["ho_confirmed"] = True
+            else:
+                ue_rntis[ue_idx] = None
+                ue_confirmed_on_serving[ue_idx] = False
+                ev["ho_confirmed"] = False
+                print(
+                    f"ERRO: [HO-TRIGGER] UE{ue_idx} não concluiu HO #{idx + 1} para PCI={dst_pci} em 6.0s.",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             all_events.append(ev)
             by_ue[str(ue_idx)].append(ev)
@@ -711,7 +794,7 @@ def main() -> int:
     # Modo Multi-UE (Marco 8)
     ap.add_argument("--ues-json", default="", help="ues.json gerado por ran/ue_gen.py (Marco 8)")
     ap.add_argument("--ue-logs", default="", help="Mapa ue_idx=log_path, ex.: 1=/tmp/ntn5g/oaiue_ue1_stdout.log,2=...")
-    ap.add_argument("--ue-stagger-s", type=float, default=2.0, help="Intervalo entre handovers de UEs consecutivos no mesmo salto (s)")
+    ap.add_argument("--ue-stagger-s", type=float, default=2.5, help="Intervalo entre handovers de UEs consecutivos no mesmo salto (s)")
     ap.add_argument("--trigger-template", default="", help="Lista CSV de templates de trigger com {ue}")
     args = ap.parse_args()
     return asyncio.run(run(args))

@@ -851,7 +851,6 @@ int main(int argc, char** argv) {
                 std::vector<bool> ho_triggered(static_cast<std::size_t>(n_ues), false);
                 std::vector<int> ho_stage(static_cast<std::size_t>(n_ues), 0);
                 std::vector<Clock::time_point> ho_origin(static_cast<std::size_t>(n_ues));
-                Clock::time_point last_trig_check{};
                 std::uint64_t paced_samples = 0;
 
                 auto store_weights_ue = [&](int u, const std::vector<float>& wv) {
@@ -1072,33 +1071,28 @@ int main(int argc, char** argv) {
 
                     if (cfg.ho_gain_profile && ho_started) {
                         const auto now_ho = Clock::now();
-                        const bool check_trigs = (now_ho - last_trig_check >= std::chrono::milliseconds(5));
-                        if (check_trigs) {
-                            last_trig_check = now_ho;
-                        }
+                        // Checa arquivos trigger a cada bloco DL (~1 ms) apenas para UEs com estágio pendente.
                         for (int u = 0; u < n_ues; ++u) {
                             const auto ui = static_cast<std::size_t>(u);
                             const auto& u_trigs = ue_ho_trig_files[ui];
                             if (n_sats >= 3) {
-                                if (check_trigs) {
-                                    const std::size_t trig_idx = static_cast<std::size_t>(ho_stage[ui]);
-                                    if (trig_idx < u_trigs.size() &&
-                                        (ho_stage[ui] == 0 || std::chrono::duration<double>(now_ho - ho_origin[ui]).count() >= cfg.ho_ramp_s) &&
-                                        !u_trigs[trig_idx].empty() &&
-                                        ::access(u_trigs[trig_idx].c_str(), F_OK) == 0) {
-                                        ho_stage[ui] += 1;
-                                        ho_origin[ui] = now_ho;
-                                        const std::string utag = (n_ues > 1) ? (" UE" + std::to_string(u + 1)) : "";
-                                        log_line("[MULTI-DL]" + utag + " HO #" + std::to_string(ho_stage[ui]) +
-                                                 " trigger detected (" + u_trigs[trig_idx] + ") — ramping over " +
-                                                 std::to_string(cfg.ho_ramp_s) + "s");
-                                    }
+                                const std::size_t trig_idx = static_cast<std::size_t>(ho_stage[ui]);
+                                if (trig_idx < u_trigs.size() &&
+                                    (ho_stage[ui] == 0 || std::chrono::duration<double>(now_ho - ho_origin[ui]).count() >= cfg.ho_ramp_s) &&
+                                    !u_trigs[trig_idx].empty() &&
+                                    ::access(u_trigs[trig_idx].c_str(), F_OK) == 0) {
+                                    ho_stage[ui] += 1;
+                                    ho_origin[ui] = now_ho;
+                                    const std::string utag = (n_ues > 1) ? (" UE" + std::to_string(u + 1)) : "";
+                                    log_line("[MULTI-DL]" + utag + " HO #" + std::to_string(ho_stage[ui]) +
+                                             " trigger detected (" + u_trigs[trig_idx] + ") — ramping over " +
+                                             std::to_string(cfg.ho_ramp_s) + "s");
                                 }
                                 const double elapsed_s = std::chrono::duration<double>(now_ho - ho_origin[ui]).count();
                                 weights[ui] = ntn::compute_nsat_ho_weights(n_sats, ho_chain_0idx, ho_stage[ui], elapsed_s, cfg.ho_ramp_s);
                             } else {
                                 if (!ho_triggered[ui]) {
-                                    if (check_trigs && !u_trigs.empty() && ::access(u_trigs[0].c_str(), F_OK) == 0) {
+                                    if (!u_trigs.empty() && ::access(u_trigs[0].c_str(), F_OK) == 0) {
                                         ho_triggered[ui] = true;
                                         ho_origin[ui] = now_ho;
                                         const std::string utag = (n_ues > 1) ? (" UE" + std::to_string(u + 1)) : "";
