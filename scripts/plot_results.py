@@ -628,12 +628,240 @@ def plot_fig5_m5(log_dir: Path, out_dir: Path) -> None:
     save_fig(fig, out_dir, "fig5_handover_m5")
 
 
+def plot_fig6_m6(log_dir: Path, out_dir: Path, m6_csv: Path | None = None) -> None:
+    from matplotlib.gridspec import GridSpec
+    from matplotlib.patches import Patch
+
+    csv_path = m6_csv if m6_csv is not None else (log_dir / "m6_constellation_telemetry.csv")
+    if not csv_path.exists():
+        print(f"AVISO: {csv_path} não encontrado — pulando Figura 6.")
+        return
+
+    rows = read_csv_rows(csv_path)
+    if len(rows) < 2:
+        print(f"AVISO: {csv_path} com menos de 2 linhas — pulando Figura 6.")
+        return
+
+    ts = np.array([r["timestamp"] for r in rows])
+    t0 = float(ts[0])
+    t = ts - t0
+    e1 = np.array([r["sat1_elev_deg"] for r in rows])
+    e2 = np.array([r["sat2_elev_deg"] for r in rows])
+    e3 = np.array([r["sat3_elev_deg"] for r in rows])
+    w1 = np.array([r["w1"] for r in rows])
+    w2 = np.array([r["w2"] for r in rows])
+    w3 = np.array([r["w3"] for r in rows])
+    w_sum = w1 + w2 + w3
+    pci = np.array([int(round(r["active_pci"])) if not math.isnan(r["active_pci"]) else 1 for r in rows])
+    rtt = np.array([r["rtt_ms"] for r in rows])
+    snr_dl = np.array([r.get("snr_dl_db", float("nan")) for r in rows])
+    cqi = np.array([r.get("cqi", float("nan")) for r in rows])
+    dl_mcs = np.array([r.get("dl_mcs", float("nan")) for r in rows])
+    pusch_sinr = np.array([r.get("pusch_sinr", float("nan")) for r in rows])
+
+    # Detecta segmentos contíguos por active_pci e transições de handover (1->2, 2->3)
+    segments: list[tuple[int, float, float]] = []
+    seg_start_idx = 0
+    for i in range(1, len(pci)):
+        if pci[i] != pci[i - 1]:
+            segments.append((int(pci[seg_start_idx]), float(t[seg_start_idx]), float(t[i])))
+            seg_start_idx = i
+    segments.append((int(pci[seg_start_idx]), float(t[seg_start_idx]), float(t[-1])))
+
+    transitions: list[tuple[int, int, float, float, float]] = []
+    # (src_pci, dst_pci, hit_start_s, hit_end_s, hit_ms)
+    for i in range(1, len(pci)):
+        if pci[i] != pci[i - 1]:
+            # Procura o maior gap imediatamente em torno da troca de PCI ([-2.0 s, +1.5 s])
+            lo_t = float(t[i]) - 2.0
+            hi_t = float(t[i]) + 1.5
+            best_gap = 0.0
+            best_j = i
+            for j in range(1, len(t)):
+                if t[j] >= lo_t and t[j - 1] <= hi_t:
+                    gap_ms = (float(t[j]) - float(t[j - 1])) * 1000.0
+                    if gap_ms > best_gap:
+                        best_gap = gap_ms
+                        best_j = j
+            transitions.append((int(pci[i - 1]), int(pci[i]), float(t[best_j - 1]), float(t[best_j]), best_gap))
+
+    # Insere NaN nos gaps maiores (> 350 ms) para não traçar reta falsa atravessando os HITs
+    t_rtt_list: list[float] = [float(t[0])]
+    rtt_list: list[float] = [float(rtt[0])]
+    for i in range(1, len(t)):
+        if (float(t[i]) - float(t[i - 1])) * 1000.0 > 350.0:
+            t_rtt_list.append(float("nan"))
+            rtt_list.append(float("nan"))
+        t_rtt_list.append(float(t[i]))
+        rtt_list.append(float(rtt[i]))
+    t_rtt_plot = np.array(t_rtt_list)
+    rtt_plot = np.array(rtt_list)
+
+    pci_colors = {1: C_BLUE, 2: C_ORANGE, 3: C_GREEN}
+    pci_names = {1: "PCI=1 (SAT1)", 2: "PCI=2 (SAT2)", 3: "PCI=3 (SAT3)"}
+
+    fig = plt.figure(figsize=(9.8, 8.6))
+    gs = GridSpec(3, 2, height_ratios=[1.25, 1.08, 1.05], width_ratios=[1.25, 1.0], hspace=0.46, wspace=0.50)
+
+    ax_rtt = fig.add_subplot(gs[0, :])
+    ax_orb = fig.add_subplot(gs[1, :], sharex=ax_rtt)
+    ax_la = fig.add_subplot(gs[2, 0], sharex=ax_rtt)
+    ax_w = fig.add_subplot(gs[2, 1], sharex=ax_rtt)
+
+    t_min = float(t[0]) - 0.8
+    t_max = float(t[-1]) + 0.8
+    ax_rtt.set_xlim(t_min, t_max)
+
+    # --- Painel (a): RTT ICMP 10 Hz + regiões por PCI + HIT #1 e HIT #2 ---
+    y_data_max = float(np.nanmax(rtt)) if np.any(np.isfinite(rtt)) else 500.0
+    y_max_rtt = max(y_data_max * 1.32, 620.0)
+    ax_rtt.set_ylim(0, y_max_rtt)
+
+    seen_pci_legend: set[int] = set()
+    for p_id, s_t, e_t in segments:
+        col = pci_colors.get(p_id, C_GRAY)
+        lbl = pci_names.get(p_id, f"PCI={p_id}") if p_id not in seen_pci_legend else None
+        seen_pci_legend.add(p_id)
+        ax_rtt.axvspan(s_t, e_t, color=col, alpha=0.07, zorder=0, label=lbl)
+        if e_t - s_t > 4.0:
+            ax_rtt.text(
+                (s_t + e_t) / 2.0,
+                y_max_rtt * 0.94,
+                pci_names.get(p_id, f"PCI={p_id}"),
+                ha="center",
+                va="top",
+                fontsize=7.6,
+                fontweight="bold",
+                color=col,
+                bbox=dict(boxstyle="round,pad=0.18", facecolor="white", alpha=0.78, edgecolor=col, lw=0.55),
+                zorder=4,
+            )
+
+    ax_rtt.plot(
+        t_rtt_plot, rtt_plot,
+        color=C_DARK, lw=0.85, alpha=0.82, marker="o", ms=1.8, zorder=3,
+        label=f"RTT ICMP 10 Hz (n={len(rows)})",
+    )
+
+    for idx_tr, (src_p, dst_p, hs, he, hit_ms) in enumerate(transitions, start=1):
+        ax_rtt.axvspan(hs, he, color=C_AMBER, alpha=0.35, zorder=2)
+        ax_rtt.axvline(hs, color=C_ORANGE if idx_tr == 1 else C_GREEN, lw=1.0, ls="--", zorder=2)
+        mid = (hs + he) / 2.0
+        # Coloca caixas HIT alternando levemente a altura e ancorando lateralmente sem sair do eixo
+        y_box = y_max_rtt * (0.72 if idx_tr == 1 else 0.78)
+        span_t = max(t_max - t_min, 1.0)
+        shift_mag = min(4.2, span_t * 0.14)
+        x_shift = -shift_mag if (idx_tr == 1 and mid - t_min > shift_mag * 1.4) else (
+            shift_mag if (idx_tr == 2 and t_max - mid > shift_mag * 1.4) else 0.0
+        )
+        ax_rtt.annotate(
+            f"HO #{idx_tr} ({src_p}→{dst_p})\nHIT = {hit_ms:.1f} ms",
+            xy=(mid, y_max_rtt * 0.56),
+            xytext=(mid + x_shift, y_box),
+            ha="center",
+            va="center",
+            fontsize=7.3,
+            fontweight="bold",
+            color="#7C2D12",
+            bbox=dict(boxstyle="round,pad=0.22", facecolor="#FFFBEB", edgecolor=C_AMBER, lw=0.8),
+            arrowprops=dict(arrowstyle="->", color="#B45309", lw=0.9),
+            zorder=5,
+        )
+
+    ax_rtt.set_ylabel("RTT ICMP (ms)")
+    ax_rtt.set_title(
+        f"Marco 6 — Constelação LEO 3-Satélites (ns-3.43 ISL + OpenCL 3.0 NTN-TDL-D Rural, n={len(rows)})",
+        pad=24,
+    )
+    ax_rtt.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=4, frameon=False, fontsize=7.6)
+
+    # --- Painel (b): Elevação dos 3 satélites + SNR_DL ativo ---
+    for p_id, s_t, e_t in segments:
+        ax_orb.axvspan(s_t, e_t, color=pci_colors.get(p_id, C_GRAY), alpha=0.05, zorder=0)
+    for idx_tr, (_src_p, _dst_p, hs, _he, _hit_ms) in enumerate(transitions, start=1):
+        ax_orb.axvline(hs, color=C_GRAY, lw=0.95, ls="--", zorder=2)
+
+    l_e1 = ax_orb.plot(t, e1, color=C_BLUE, lw=1.85, label="Elev. SAT1 (°)")
+    l_e2 = ax_orb.plot(t, e2, color=C_ORANGE, lw=1.85, label="Elev. SAT2 (°)")
+    l_e3 = ax_orb.plot(t, e3, color=C_GREEN, lw=1.85, label="Elev. SAT3 (°)")
+    ax_orb.set_ylabel("Elevação (°)", color=C_DARK)
+    e_valid = np.concatenate([e1[np.isfinite(e1)], e2[np.isfinite(e2)], e3[np.isfinite(e3)]])
+    if e_valid.size > 0:
+        ax_orb.set_ylim(max(0.0, float(np.min(e_valid)) - 4.0), min(92.0, float(np.max(e_valid)) + 6.0))
+
+    ax_snr = ax_orb.twinx()
+    ax_snr.spines["top"].set_visible(False)
+    l_snr = ax_snr.plot(t, snr_dl, color=C_PURPLE, lw=1.85, ls="-.", label="SNR DL ativo (dB)")
+    ax_snr.set_ylabel("SNR DL ativo (dB)", color=C_PURPLE)
+    ax_snr.tick_params(axis="y", labelcolor=C_PURPLE)
+    if np.any(np.isfinite(snr_dl)):
+        s_min = float(np.nanmin(snr_dl))
+        s_max = float(np.nanmax(snr_dl))
+        pad = max(0.5, (s_max - s_min) * 0.22)
+        ax_snr.set_ylim(s_min - pad, s_max + pad)
+    ax_snr.grid(False)
+
+    lines_b = l_e1 + l_e2 + l_e3 + l_snr
+    ax_orb.legend(lines_b, [ln.get_label() for ln in lines_b], loc="lower center",
+                  bbox_to_anchor=(0.5, 1.01), ncol=4, frameon=False, fontsize=7.6)
+
+    # --- Painel (c, esq): Adaptação de enlace (CQI, DL_MCS, PUSCH_SINR) ---
+    for _src_p, _dst_p, hs, _he, _hit_ms in transitions:
+        ax_la.axvline(hs, color=C_GRAY, lw=0.9, ls="--", alpha=0.8, zorder=1)
+    la_cqi = ax_la.step(t, cqi, where="post", color=C_BLUE, lw=1.7, label="CQI reportado")
+    la_mcs = ax_la.step(t, dl_mcs, where="post", color=C_ORANGE, lw=1.6, label="DL MCS")
+    la_ref = ax_la.axhline(15.0, color=C_GRAY, lw=0.95, ls=":", label="Legado limpo (CQI=15)")
+    ax_la.set_ylabel("CQI / DL MCS")
+    ax_la.set_xlabel("Tempo na passagem (s)")
+    ax_la.set_ylim(0.5, 16.8)
+    ax_la.set_yticks([2, 5, 8, 12, 15])
+    ax_la.set_title("Adaptação de Enlace (NTN-TDL-D Rural)", fontsize=9.4, fontweight="bold")
+
+    ax_ps = ax_la.twinx()
+    ax_ps.spines["top"].set_visible(False)
+    la_sinr = ax_ps.plot(t, pusch_sinr, color=C_GREEN, lw=1.0, alpha=0.72, label="PUSCH SINR (dB)")
+    ax_ps.set_ylabel("PUSCH SINR (dB)", color=C_GREEN)
+    ax_ps.tick_params(axis="y", labelcolor=C_GREEN)
+    if np.any(np.isfinite(pusch_sinr)):
+        ps_min = min(-15.0, float(np.nanmin(pusch_sinr)) - 3.0)
+        ps_max = max(16.0, float(np.nanmax(pusch_sinr)) + 3.0)
+        ax_ps.set_ylim(ps_min, ps_max)
+    ax_ps.grid(False)
+
+    lines_c = la_cqi + la_mcs + la_sinr + [la_ref]
+    ax_la.legend(lines_c, [ln.get_label() for ln in lines_c], loc="upper center",
+                 bbox_to_anchor=(0.5, -0.28), ncol=2, frameon=False, fontsize=7.4)
+
+    # --- Painel (c, dir): Pesos DL w = (w1, w2, w3) ---
+    for _src_p, _dst_p, hs, _he, _hit_ms in transitions:
+        ax_w.axvline(hs, color=C_GRAY, lw=0.9, ls="--", alpha=0.8, zorder=1)
+    lw1 = ax_w.plot(t, w1, color=C_BLUE, lw=1.85, label="w1 (SAT1)")
+    lw2 = ax_w.plot(t, w2, color=C_ORANGE, lw=1.85, label="w2 (SAT2)")
+    lw3 = ax_w.plot(t, w3, color=C_GREEN, lw=1.85, label="w3 (SAT3)")
+    lws = ax_w.plot(t, w_sum, color=C_GRAY, lw=1.25, ls="--", label="Soma w1+w2+w3 (≤1.0)")
+    ax_w.set_ylabel("Peso de Amplitude DL")
+    ax_w.set_xlabel("Tempo na passagem (s)")
+    ax_w.set_ylim(-0.05, 1.12)
+    ax_w.set_yticks([0.0, 0.15, 0.50, 0.85, 1.0])
+    ax_w.set_title("Pesos do Mixer DL (invariante FFT)", fontsize=9.4, fontweight="bold")
+    lines_w = lw1 + lw2 + lw3 + lws
+    ax_w.legend(lines_w, [ln.get_label() for ln in lines_w], loc="upper center",
+                bbox_to_anchor=(0.5, -0.28), ncol=2, frameon=False, fontsize=7.4)
+
+    plt.setp(ax_rtt.get_xticklabels(), visible=False)
+    plt.setp(ax_orb.get_xticklabels(), visible=False)
+
+    save_fig(fig, out_dir, "fig6_constellation_m6")
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Gera figuras IEEE (PNG 300 DPI + PDF) dos Marcos M1–M4.")
+    ap = argparse.ArgumentParser(description="Gera figuras IEEE (PNG 300 DPI + PDF) dos Marcos M1–M6.")
     ap.add_argument("--log-dir", type=Path, default=Path("logs"))
     ap.add_argument("--bench-csv", type=Path, default=None)
+    ap.add_argument("--m6-csv", type=Path, default=None, help="CSV opcional para fig6_constellation_m6")
     ap.add_argument("--out-dir", type=Path, default=Path("docs/figures"))
     ap.add_argument("--only-fig5", action="store_true", help="Regenera apenas fig5_handover_m5")
+    ap.add_argument("--only-fig6", action="store_true", help="Regenera apenas fig6_constellation_m6")
     args = ap.parse_args()
 
     bench_csv = args.bench_csv
@@ -641,13 +869,21 @@ def main() -> int:
         candidate = args.log_dir / "bench_cpu_vs_opencl.csv"
         bench_csv = candidate if candidate.exists() else Path("/tmp/bench_cpu_vs_opencl.csv")
 
-    if not args.only_fig5:
+    if args.only_fig6:
+        plot_fig6_m6(args.log_dir, args.out_dir, args.m6_csv)
+    elif args.only_fig5:
+        if (args.log_dir / "m5_handover_telemetry.csv").exists():
+            plot_fig5_m5(args.log_dir, args.out_dir)
+    else:
         plot_fig1_rtt(args.log_dir, args.out_dir)
         plot_fig2_m3(args.log_dir, args.out_dir)
         plot_fig3_m4(args.log_dir, args.out_dir)
         plot_fig4_bench(bench_csv, args.out_dir)
-    if (args.log_dir / "m5_handover_telemetry.csv").exists():
-        plot_fig5_m5(args.log_dir, args.out_dir)
+        if (args.log_dir / "m5_handover_telemetry.csv").exists():
+            plot_fig5_m5(args.log_dir, args.out_dir)
+        m6_target = args.m6_csv if args.m6_csv is not None else (args.log_dir / "m6_constellation_telemetry.csv")
+        if m6_target.exists():
+            plot_fig6_m6(args.log_dir, args.out_dir, args.m6_csv)
 
     print(f"Figuras geradas em {args.out_dir}:")
     for p in sorted(args.out_dir.iterdir()):
