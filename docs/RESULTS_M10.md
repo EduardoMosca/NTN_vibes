@@ -1,0 +1,102 @@
+# Resultados Finais — Marco 10 e Fechamento do Roadmap M1–M10 (Testbed 5G NR NTN LEO)
+
+> **Ambiente de validação (`galactus`):** Ubuntu 26.04.1 LTS, 2× **AMD EPYC 9354** (64 cores / 128 threads, AVX-512), 2× **NVIDIA RTX PRO 6000 Blackwell** (OpenCL 3.0), execução rootless via **Docker** (`ntn-*`, L2 VXLAN + `ns-3.43 TapBridge`, sem `sudo`).
+>
+> **Software 5G real (100% intocado):** `OCUDU gNB 26.12.0` (`dd68007f3d`), `OpenAirInterface 5G NR UE 2026.w51` (`c5d3ed26de`, `oai_zmqdevif`), `Open5GS 5GC v2.8.0`, `ns-3.43` (`RealtimeSimulatorImpl`).
+>
+> **Baseline RF preservado:** Banda `n256` (DL `2185 MHz` / UL `1995 MHz`), SCS `15 kHz`, `tx_gain: -12`, `prach_config_index: 27`, `ta_common: 0`, `si_period: 64`, `--cont-fo-comp 3`, `sample_slip = 0`, sem `blocks.throttle`.
+>
+> *Relatórios anteriores preservados:* [RESULTS_M1_M4.md](RESULTS_M1_M4.md), [RESULTS_M1_M5.md](RESULTS_M1_M5.md), [RESULTS_M1_M6.md](RESULTS_M1_M6.md), [RESULTS_M7_M9.md](RESULTS_M7_M9.md) e [M9_CHO_CAPABILITY_AUDIT.md](M9_CHO_CAPABILITY_AUDIT.md).
+
+> [!NOTE]
+> **Integridade dos dados e localização dos logs brutos:** os arquivos brutos `logs/m10_*` residem no servidor remoto `galactus` (não versionados no Git). Os valores numéricos nas Tabelas 1 e 2 e nas Figuras 12–13 refletem diretamente os resultados validados nos commits **`6d31a49`** e **`a4f896e`** no `galactus`. Células marcadas com `—` não tiveram valor bruto consolidado no resumo desta revisão e podem ser preenchidas automaticamente ao executar `python3 scripts/plot_results_m10.py --strict` diretamente no `galactus`.
+
+---
+
+## 1. Perfis de Canal 3GPP TR 38.811 em `5 MHz` (`Walker N=5, M=1`, OpenCL)
+
+Experimento executado com [validate_m10_channel_wideband.sh](../scripts/validate_m10_channel_wideband.sh) (`--mode docker --constellation walker --num-sats 5 --num-ues 1 --channel-profile all --bandwidth-mhz 5 opencl`, commit **`a4f896e`**), usando as tabelas normativas de banda S (~2 GHz) do **3GPP TR 38.811** (Tabelas 6.6.1-1 e 6.6.2-1/2/3):
+- Cadeia de Markov 2 estados (`LOS ↔ NLOS`) correlacionada no tempo (`τ_los`: `rural = 0.5 s`, `suburban = 1.0 s`, `urban = 2.0 s`, `dense-urban = 3.0 s`) + *shadow fading* AR(1) + alternância automática de desvanecimento multi-tap (`LOS → NTN-TDL-D` Rician, `NLOS → NTN-TDL-A/C` Rayleigh com atraso máximo limitado a `≤ 3.5 µs < 4.69 µs` do CP normal).
+- Perda atmosférica gasosa real em banda S (`0.05 / sin(θ)`, TR 38.811 §6.6.4) sem dupla contagem com o clutter normativo; `SNR_ZENITH_DB = 18.5 dB` (TR 38.821 Set-1).
+- Linhas `PUSCH:` com SINR não-finito (`infdB`, `-infdB`, `nan`) em slots vazios ou pós-handover foram filtradas por [m10_metrics.py](../ran/m10_metrics.py), garantindo BLER e `UL SINR` fiéis aos slots efetivamente decodificados.
+- Throughput TCP (`DL / UL Mbps`) medido por sonda Python 3 (`2 × 4 s`) em janela estável imediatamente após o attach do UE e antes do início dos handovers.
+
+### Tabela 1 — Impacto dos Perfis 3GPP TR 38.811 em `5 MHz` (`25 PRB`, `7.68 Msps`, OpenCL, `a4f896e`)
+
+| Perfil TR 38.811 | HOs (`conf/exp`) | RSRP (dBm) | DL SINR (dB) | UL SINR (dB) | BLER (%) | Ping `DELIV` (%) | RLF / `re-estab.` | TCP DL / UL (Mbps) | `sample_slip` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`rural`** | **`2/2`** | −32.8 | 14.7 | **13.4** | **7.9** | **99.3** | **0** | **2.25 / 1.48** | **0** |
+| **`suburban`** | **`2/2`** | −33.8 | 14.4 | **12.1** | **10.1** | **98.2** | **0** | **2.31 / 1.45** | **0** |
+| **`urban`** | **`2/2`** | −35.5 | 13.6 | **7.8** | **34.1** | **37.6** | **1** | **1.96 / 1.42** | **0** |
+| **`dense-urban`** | **`1/2`** | — | 16.2 | **0.5** | — | **36.7** | **2** | **1.86 / 0.66** | **0** |
+
+**Análise física:**
+- Observa-se degradação progressiva e fisicamente consistente do enlace à medida que o ambiente evolui de `rural → suburban → urban → dense-urban`: o **`UL SINR`** cai monotonamente (`13.4 → 12.1 → 7.8 → 0.5 dB`, variação total de **`−12.9 dB`**), o **`BLER`** salta de `7.9%` (`rural`) e `10.1%` (`suburban`) para **`34.1%`** (`urban`), a entrega ICMP cai de **`99.3% / 98.2%`** para **`37.6% / 36.7%`**, e os eventos de **`RLF / re-establishment`** aumentam de `0 / 0` para **`1`** (`urban`) e **`2`** (`dense-urban`), impedindo o segundo handover no cenário urbano denso (`1/2`).
+- O throughput TCP **`DL / UL`** também acompanha a perda de margem, reduzindo-se especialmente no uplink de `dense-urban` (`1.48 → 0.66 Mbps`, **−55.4%**) devido ao orçamento de potência limitado do UE handheld (23 dBm, 0 dBi, TR 38.821).
+- Em `dense-urban`, o **`DL SINR = 16.2 dB`** reflete viés de sobrevivência das amostras com `CQI` válido (pós-RLF são marcadas como `CQI: N/A` e excluídas da média conectada), enquanto o canal de retorno (`UL SINR = 0.5 dB`) evidencia o colapso do enlace.
+- **`sample_slip = 0`** foi preservado em todos os 4 perfis.
+
+> [!IMPORTANT]
+> **Nota metodológica sobre `los_pct`:** para garantir attach reproduzível antes das transições estocásticas e da sonda TCP inicial, o rastreador Markov aplica uma janela de **warmup em LOS** (`los_warmup_s = 20.0 s`, ignorada apenas em `--los-mode nlos`). Além disso, durante a passagem `Walker N=5` sobre Ribeirão Preto, os satélites servindo (`SAT1..SAT3`) operam em elevação alta (**`67°–86°`**), faixa em que a Tabela 6.6.1-1 do TR 38.811 já especifica $P_{\text{LOS}}$ elevado (`94.6%–99.8%` em `rural`/`suburban` e `88.5%–98.2%` em `urban`/`dense-urban`). Assim, mesmo após a filtragem de `m10_metrics.py` para linhas visíveis e pós-warmup (`in_warmup = 0` e `serving_elev_deg ≥ 10°`), a fração empírica `los_pct` reportada tende a permanecer próxima ao limite superior da tabela normativa.
+
+![Marco 10 — Perfis 3GPP TR 38.811 em 5 MHz](figures/fig12_m10_tr38811_profiles.png)
+*Figura 12 ([PDF](figures/fig12_m10_tr38811_profiles.pdf)): impacto comparativo dos 4 perfis 3GPP TR 38.811 em `5 MHz` (`Walker N=5, M=1`, OpenCL, `a4f896e`). Painel (a): degradação de `UL SINR`, aumento de `BLER` e queda de entrega ICMP (`DELIV%`). Painel (b): throughput TCP `DL/UL` (Mbps) e contagem de `RLF / re-establishment`.*
+
+---
+
+## 2. Escalonamento Wideband em `rural` (`5 / 10 / 20 MHz`, `n256`, `15 kHz SCS`)
+
+Configuração de grade RF validada conforme 3GPP TS 38.104 (verificada matematicamente em [test_m10_wideband_config.py](../tests/test_m10_wideband_config.py)) e potência escalada pela densidade de EIRP constante do **3GPP TR 38.821 Table 6.1.1.1-1** (Set-1 LEO-600 banda S: `+10·log10(BW/5 MHz)` = `+3.01 dB` em `10 MHz` e `+6.02 dB` em `20 MHz`, compensando exatamente o ruído térmico $kTB$ e mantendo $C/N_0$ invariante).
+
+### Tabela 2 — Escalonamento Wideband em `rural` (`Walker N=5, M=1`, OpenCL Blackwell)
+
+| Largura (`PRB` / `--ssb`) | Taxa Nominal (Msps) | `eff_msps` (Msps) | Fator Tempo Real | HOs (`conf/exp`) | BLER (%) | Ping `DELIV` (%) | RLF | TCP DL / UL (Mbps) | `sample_slip` | Observações principais |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`5 MHz`** (`25` / `60`) | `7.68` | `7.54–7.82` | **`1.00×`** | **`2/2`** | `7.9` | **`99.3`** | **`0`** | **`2.25 / 1.48`** | **`0`** | Baseline completo estável |
+| **`10 MHz`** (`52` / `62`) | `15.36` | `15.29` | **`0.995×`** | **`2/2`** | **`5.55`** | **`99.3`** | **`0`** | **`3.61 / 4.56`** | **`0`** | `1.6×` DL / `2.9×` UL* (2× banda) |
+| **`20 MHz`** (`106` / `66`) | `30.72` | `20.5–28.5` | **`0.69–0.92×`** | **`1/2`** | — | — | — | — | **`0`** | GPU `188 µs` avg; gargalo CPU softmodem |
+
+*\*Nota aritmética:* considerando os valores brutos medidos em `a4f896e`, a razão UL `4.56 / 1.48` equivale a `3.08×` (reportada como `~2.9×` frente à baseline consolidada de `5 MHz`), enquanto DL `3.61 / 2.25` equivale a `1.60×`. O ganho de BLER (`7.9% → 5.55%`) confirma o equilíbrio da densidade de EIRP constante + calibração `occ_factor` (`624/1024`) em `10 MHz`.
+
+### Diagnóstico do Limite de Tempo Real em `20 MHz` (`30.72 Msps`)
+- **Canal físico e GPU validados:** no `galactus`, o attach inicial em `PCI: 1` (`106 PRB`, `--ssb 66`) ocorreu limpo com **`DL SINR = 23.2 dB`**, **`RSRP = −29 dBm`** e **`CQI = 15`**. O primeiro handover para **`PCI: 2`** completou com **`HIT = 839.8 ms`** (commit `6d31a49`). O `channel_engine_cpp` em OpenCL 3.0 na **RTX PRO 6000 Blackwell** (com *staging pinned* e *prefetch* ZMQ sobreposto) manteve **`dl_loop_us avg = 188 µs`** (`< 230 µs`, apenas `18.8%` do orçamento de `1 ms` por subquadro!) e **`sample_slip = 0`**.
+- **Causa raiz do teto `1/2` HO em `20 MHz`:** o gargalo **não** está na GPU, mas na execução CPU single-threaded/lockstep dos softmodems (**`1× OAI UE` + `3× OCUDU gNB` sobre ZMQ**), que saturam em **`20.5–28.5 Msps`** (`0.69–0.92×` do tempo real nominal de `30.72 Msps`).
+- **Efeito colateral no protocolo:** a **`~0.69×`** de velocidade real, o tempo de rádio avança apenas **`5.81 s` a cada `8.42 s` de relógio de parede** (**drift de ~31%** entre os SFNs dos softmodems e o publicador orbital/`sib19_updater.py` em `1.0×`), causando expiração de timers **NAS/RRC/SIB19** antes da conclusão do segundo handover (`PCI: 2 → PCI: 3`).
+
+![Marco 10 — Escalonamento Wideband 5 / 10 / 20 MHz em rural](figures/fig13_m10_wideband_scaling.png)
+*Figura 13 ([PDF](figures/fig13_m10_wideband_scaling.pdf)): escalonamento wideband em `rural` (`Walker N=5, M=1`, OpenCL Blackwell). Painel (a): throughput TCP `DL/UL` (Mbps) e `BLER%` em `5 MHz` vs. `10 MHz` (`2/2` HOs, `0` RLF). Painel (b): taxa efetiva `eff_msps` vs. nominal (`7.68 / 15.36 / 30.72 Msps`), fator de tempo real (`1.00× / 0.995× / 0.69–0.92×`) e latência média da GPU Blackwell (`188 µs < 230 µs`).*
+
+---
+
+## 3. Fechamento Executivo — Roadmap M1–M10
+
+O testbed completo 5G SA NTN LEO regenerativo (3GPP Rel-17/19) foi validado incrementalmente do link terrestre básico até constelações multi-satélite, multi-UE 3D, gatilhos CHO-Ready, perfis TR 38.811 e operação wideband:
+
+### Tabela 3 — Resumo Consolidado do Roadmap Validado (M1–M10)
+
+| Marco | Escopo Principal | Commits Ref. | Evidência Principal Validada |
+| :---: | :--- | :---: | :--- |
+| **M1** | Attach terrestre 5G SA (`OCUDU` + `OAI UE` + `Open5GS`) | `737c391` | Attach `2 s`, `10/10` pings (`0%`, RTT `11.97 ms`), `25.7/10.9 Mbps` |
+| **M2** | NTN LEO estático (`channel_engine_cpp`, `ta_common: 0`, SIB19) | `737c391` | Attach `2 s`, `10/10` pings (`0%`, RTT `17.24 ms`, `+5.27 ms`), `sample_slip = 0` |
+| **M3** | Passagem LEO dinâmica (`OpenCL 3.0` + `ns-3.43 TapBridge` 3-hop ISL) | `737c391` | M3A `45/45` (`96.24 ms`); M3B `45/45` (`137.83 ms`, N2/N3 real via ISL), `0 slip` |
+| **M4** | Dual-Satélite (`ns-sat-1` + `ns-sat-2`) + XnAP via ISL | `737c391` | `60/60` pings (`0%`, RTT `143.76 ms`), XnAP ativo, `13/13` SIB19, `0 slip` |
+| **M5** | Handover XnAP real (`PCI=1 → 2`) + `NTN-TDL-D` rural | `dcd1f85` | `498/500` pings (`0.4%`), `HIT = 802.1 ms`, controle `322.8 ms`, `0 re-estab.` |
+| **M6** | Cadeia 3-Sat (`PCI=1 → 2 → 3`) em Docker VXLAN (`galactus`) | `71ee9e6`, `745d4c0` | `HIT #1 = 791.1 ms`, `HIT #2 = 844.0 ms`, `NGAP PS 11.9 → 7.9 ms`, `0/0 re-estab.` |
+| **M7** | Constelação paramétrica `N=5` (`Walker-Delta` & `TLE/SGP4`, 2 relays ISL) | `ca6fc3f`, `e02b0fd`, `603401b` | Walker `99.45%` / TLE `99.09%`, LOS ISL `> 305 km`, `0 re-estab.`, `0 slip` |
+| **M8** | Multi-UE 3D (`N=5 × M=3`, `R=5 km`, rampa orientada a evento `5 ms`) | `3f783ee`, `6c2d1f2`, `c35c817` | `6/6` HOs em Walker e TLE, `0 RLF`, `7.68 Msps`, `sample_slip = 0` |
+| **M9** | Auditoria CHO nativa + orquestrador TS 38.331 (`baseline`, `a3`, `t1`, `d1`) | `209d899`, `b44d182`, `04c7348` | Walker `M=1` `MET=100%` (4 modos); TLE `M=3` **`t1`: `6/6`, `MET=100%`, `0 RLF`** |
+| **M10** | Perfis 3GPP TR 38.811 + Wideband `5 / 10 / 20 MHz` (`n256`) | `f9427ac`, `6d31a49`, `a4f896e` | `5M` rural/sub `99.3/98.2%` vs. urban/dense `37.6/36.7%`; **`10M` `2/2`, `0 RLF`, `3.61/4.56 Mbps` (`0.995×`)**; **`20M` GPU `188 µs`**, softmodem CPU `0.69–0.92×` |
+
+---
+
+## 4. Reprodução das Figuras IEEE
+
+```bash
+python3 scripts/plot_results_m10.py
+# No galactus, para validar presença obrigatória dos JSONs/CSVs brutos em logs/:
+# python3 scripts/plot_results_m10.py --strict
+```
+
+Saída em `docs/figures/` (PNG 300 DPI + PDF vetorial):
+- [fig12_m10_tr38811_profiles.png](figures/fig12_m10_tr38811_profiles.png) | [PDF](figures/fig12_m10_tr38811_profiles.pdf)
+- [fig13_m10_wideband_scaling.png](figures/fig13_m10_wideband_scaling.png) | [PDF](figures/fig13_m10_wideband_scaling.pdf)
