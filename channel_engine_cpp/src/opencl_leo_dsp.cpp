@@ -177,6 +177,33 @@ OpenCLLeoDsp::OpenCLLeoDsp(double srate_hz,
     if (err != CL_SUCCESS) {
         throw std::runtime_error("clEnqueueWriteBuffer(ring_buf init) failed");
     }
+
+    // Staging pinned persistente (CL_MEM_ALLOC_HOST_PTR): acelera DMA PCIe na GPU discreta
+    // e mantém compatibilidade zero-copy UMA na Intel Arc. Fallback silencioso se indisponível.
+    cl_int st_err = CL_SUCCESS;
+    in_stage_buf_ = clCreateBuffer(context_, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR, out_bytes, nullptr, &st_err);
+    if (st_err == CL_SUCCESS && in_stage_buf_) {
+        void* mapped = clEnqueueMapBuffer(queue_, in_stage_buf_, CL_TRUE, CL_MAP_WRITE, 0, out_bytes,
+                                          0, nullptr, nullptr, &st_err);
+        if (st_err == CL_SUCCESS && mapped) {
+            in_stage_ptr_ = static_cast<Cf32*>(mapped);
+        } else {
+            clReleaseMemObject(in_stage_buf_);
+            in_stage_buf_ = nullptr;
+        }
+    }
+    st_err = CL_SUCCESS;
+    out_stage_buf_ = clCreateBuffer(context_, CL_MEM_WRITE_ONLY | CL_MEM_ALLOC_HOST_PTR, out_bytes, nullptr, &st_err);
+    if (st_err == CL_SUCCESS && out_stage_buf_) {
+        void* mapped = clEnqueueMapBuffer(queue_, out_stage_buf_, CL_TRUE, CL_MAP_READ, 0, out_bytes,
+                                          0, nullptr, nullptr, &st_err);
+        if (st_err == CL_SUCCESS && mapped) {
+            out_stage_ptr_ = static_cast<Cf32*>(mapped);
+        } else {
+            clReleaseMemObject(out_stage_buf_);
+            out_stage_buf_ = nullptr;
+        }
+    }
 #endif
 }
 
@@ -186,6 +213,19 @@ OpenCLLeoDsp::~OpenCLLeoDsp() {
         clFinish(queue_);
         pending_ = false;
     }
+    if (queue_ && in_stage_buf_ && in_stage_ptr_) {
+        clEnqueueUnmapMemObject(queue_, in_stage_buf_, in_stage_ptr_, 0, nullptr, nullptr);
+        in_stage_ptr_ = nullptr;
+    }
+    if (queue_ && out_stage_buf_ && out_stage_ptr_) {
+        clEnqueueUnmapMemObject(queue_, out_stage_buf_, out_stage_ptr_, 0, nullptr, nullptr);
+        out_stage_ptr_ = nullptr;
+    }
+    if (queue_) {
+        clFinish(queue_);
+    }
+    if (in_stage_buf_) clReleaseMemObject(in_stage_buf_);
+    if (out_stage_buf_) clReleaseMemObject(out_stage_buf_);
     if (ring_buf_) clReleaseMemObject(ring_buf_);
     if (out_buf_) clReleaseMemObject(out_buf_);
     if (kernel_) clReleaseKernel(kernel_);
@@ -254,12 +294,17 @@ void OpenCLLeoDsp::enqueue_process(const Cf32* in, Cf32* out, std::size_t count)
         wait_process();
     }
 
-    // 1) Write assíncrono na command queue dedicada do par (sat, ue) sem bloquear a CPU.
+    // 1) Write assíncrono via staging pinned (quando disponível) na command queue dedicada do par (sat, ue).
+    const Cf32* write_src = in;
+    if (in_stage_ptr_) {
+        std::memcpy(in_stage_ptr_, in, count * sizeof(Cf32));
+        write_src = in_stage_ptr_;
+    }
     const std::size_t base_write = write_idx_;
     const std::size_t first = std::min(count, ring_size_ - base_write);
     const std::size_t first_bytes = first * sizeof(Cf32);
     cl_int err = clEnqueueWriteBuffer(queue_, ring_buf_, CL_FALSE,
-                                      base_write * sizeof(Cf32), first_bytes, in,
+                                      base_write * sizeof(Cf32), first_bytes, write_src,
                                       0, nullptr, nullptr);
     if (err != CL_SUCCESS) {
         throw std::runtime_error("clEnqueueWriteBuffer(ring_buf write) failed: " + std::to_string(err));
@@ -267,7 +312,7 @@ void OpenCLLeoDsp::enqueue_process(const Cf32* in, Cf32* out, std::size_t count)
     if (count > first) {
         const std::size_t rem_bytes = (count - first) * sizeof(Cf32);
         err = clEnqueueWriteBuffer(queue_, ring_buf_, CL_FALSE,
-                                   0, rem_bytes, in + first,
+                                   0, rem_bytes, write_src + first,
                                    0, nullptr, nullptr);
         if (err != CL_SUCCESS) {
             throw std::runtime_error("clEnqueueWriteBuffer(ring_buf wrap) failed: " + std::to_string(err));
@@ -319,12 +364,15 @@ void OpenCLLeoDsp::enqueue_process(const Cf32* in, Cf32* out, std::size_t count)
     }
 
     const std::size_t out_bytes = count * sizeof(Cf32);
-    err = clEnqueueReadBuffer(queue_, out_buf_, CL_FALSE, 0, out_bytes, out, 0, nullptr, nullptr);
+    Cf32* read_dst = out_stage_ptr_ ? out_stage_ptr_ : out;
+    err = clEnqueueReadBuffer(queue_, out_buf_, CL_FALSE, 0, out_bytes, read_dst, 0, nullptr, nullptr);
     if (err != CL_SUCCESS) {
         throw std::runtime_error("clEnqueueReadBuffer(out_buf read) failed: " + std::to_string(err));
     }
     clFlush(queue_);
     pending_ = true;
+    pending_out_dst_ = out_stage_ptr_ ? out : nullptr;
+    pending_count_ = out_stage_ptr_ ? count : 0;
 
     // Atualiza estado contínuo imediatamente para o próximo bloco.
     const double dc = static_cast<double>(count);
@@ -352,8 +400,15 @@ void OpenCLLeoDsp::wait_process() {
         const cl_int err = clFinish(queue_);
         pending_ = false;
         if (err != CL_SUCCESS) {
+            pending_out_dst_ = nullptr;
+            pending_count_ = 0;
             throw std::runtime_error("clFinish failed: " + std::to_string(err));
         }
+        if (out_stage_ptr_ && pending_out_dst_ && pending_count_ > 0) {
+            std::memcpy(pending_out_dst_, out_stage_ptr_, pending_count_ * sizeof(Cf32));
+        }
+        pending_out_dst_ = nullptr;
+        pending_count_ = 0;
     }
 #endif
 }

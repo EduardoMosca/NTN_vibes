@@ -75,6 +75,18 @@ const char* ntn_profile_name(NtnProfile p) {
     return "unknown";
 }
 
+double tr38811_los_corr_time_s(NtnProfile profile) {
+    // Tempos de correlação Markov calibrados por ambiente preservando P_LOS(theta) estacionário da Tab. 6.6.1-1.
+    switch (profile) {
+        case NtnProfile::Rural: return 0.5;
+        case NtnProfile::Suburban: return 1.0;
+        case NtnProfile::Urban: return 2.0;
+        case NtnProfile::DenseUrban: return 3.0;
+        case NtnProfile::Clean: return 1.0;
+    }
+    return 1.0;
+}
+
 TdlProfile parse_tdl_profile(std::string_view s) {
     if (s == "none") return TdlProfile::None;
     if (s == "ntn-tdl-d") return TdlProfile::NtnTdlD;
@@ -240,14 +252,18 @@ LinkBudgetEval evaluate_ntn_link_budget(double elevation_deg,
 Tr38811ChannelState::Tr38811ChannelState(std::uint32_t seed,
                                          double los_corr_time_s,
                                          double sf_corr_time_s,
-                                         double sf_clamp_db)
+                                         double sf_clamp_db,
+                                         double los_warmup_s)
     : rng_state_(seed == 0u ? 0x51A7u : seed),
-      los_corr_time_s_(std::max(los_corr_time_s, 1.0e-3)),
+      los_corr_time_s_(los_corr_time_s > 0.0 ? los_corr_time_s : 0.0),
       sf_corr_time_s_(std::max(sf_corr_time_s, 1.0e-3)),
-      sf_clamp_db_(std::max(sf_clamp_db, 1.0)) {}
+      sf_clamp_db_(std::max(sf_clamp_db, 1.0)),
+      los_warmup_s_(std::max(los_warmup_s, 0.0)) {}
 
 void Tr38811ChannelState::reset(std::uint32_t seed) {
     rng_state_ = (seed == 0u) ? 0x51A7u : seed;
+    elapsed_s_ = 0.0;
+    in_warmup_ = false;
     initialized_ = false;
     state_ = LosState::Los;
     shadow_fading_db_ = 0.0;
@@ -270,18 +286,23 @@ void Tr38811ChannelState::step(double dt_s,
                                double elevation_deg,
                                NtnProfile profile,
                                LosMode mode) {
+    const double dt = std::max(dt_s, 0.0);
     const Tr38811Params tr = evaluate_tr38811_sband(elevation_deg, profile);
     last_p_los_ = tr.p_los;
 
-    if (mode == LosMode::Los) {
+    const bool warmup_active = (los_warmup_s_ > 0.0 && (elapsed_s_ + 1.0e-9) < los_warmup_s_ && mode != LosMode::Nlos);
+    in_warmup_ = warmup_active;
+    elapsed_s_ += dt;
+
+    if (mode == LosMode::Los || warmup_active) {
         state_ = LosState::Los;
     } else if (mode == LosMode::Nlos) {
         state_ = LosState::Nlos;
     } else if (!initialized_) {
         state_ = (static_cast<double>(next_uniform()) < tr.p_los) ? LosState::Los : LosState::Nlos;
     } else {
-        const double dt = std::max(dt_s, 0.0);
-        const double p_stay = std::exp(-dt / los_corr_time_s_);
+        const double tau_los = (los_corr_time_s_ > 0.0) ? los_corr_time_s_ : tr38811_los_corr_time_s(profile);
+        const double p_stay = std::exp(-dt / std::max(tau_los, 1.0e-3));
         if (state_ == LosState::Los) {
             const double p_to_nlos = (1.0 - tr.p_los) * (1.0 - p_stay);
             if (static_cast<double>(next_uniform()) < p_to_nlos) {
@@ -301,7 +322,6 @@ void Tr38811ChannelState::step(double dt_s,
         shadow_fading_db_ = sigma_sf * z;
         initialized_ = true;
     } else {
-        const double dt = std::max(dt_s, 0.0);
         const double rho = std::exp(-dt / sf_corr_time_s_);
         const double innov = std::sqrt(std::max(0.0, 1.0 - rho * rho));
         shadow_fading_db_ = rho * shadow_fading_db_ + innov * sigma_sf * z;
@@ -325,12 +345,15 @@ void ActiveSymbolRmsTracker::update(const Cf32* samples, std::size_t count) {
             continue;
         }
         double acc = 0.0;
-        for (std::size_t i = 0; i < win; ++i) {
+        const std::size_t stride = (win >= 1024) ? 4u : 1u;
+        std::size_t counted = 0;
+        for (std::size_t i = 0; i < win; i += stride) {
             const float re = samples[offset + i].real();
             const float im = samples[offset + i].imag();
             acc += static_cast<double>(re * re + im * im);
+            ++counted;
         }
-        const double pwr = acc / static_cast<double>(win);
+        const double pwr = acc / static_cast<double>(std::max<std::size_t>(counted, 1u));
         if (pwr > max_sym_pwr) {
             max_sym_pwr = pwr;
         }
@@ -406,12 +429,16 @@ std::array<Cf32, 4> NtnTdlDFader::step_profile(double dt_s,
     if (delay_spread_ns <= 0.0) {
         out_delays = kDefaultDelays;
     } else {
-        // Escala atrasos pelo delay spread de banda S (TR 38.811 §6.7.2) garantindo taps estritamente crescentes.
+        // Escala atrasos pelo delay spread de banda S (TR 38.811 §6.7.2) mantendo taps estritamente
+        // crescentes e dentro do CP normal (< 3.5 us < 4.69 us) em 5, 10 e 20 MHz.
+        const int max_cp_samples = std::max(4, static_cast<int>(std::floor(3.5e-6 * srate_hz)));
         const double max_span_samples = std::max(9.0, delay_spread_ns * 1.0e-9 * srate_hz * 4.0);
         out_delays[0] = 0;
         for (std::size_t k = 1; k < 4; ++k) {
+            const int min_allowed = out_delays[k - 1] + 1;
+            const int max_allowed = max_cp_samples - static_cast<int>(3 - k);
             const int d = static_cast<int>(std::llround(norm_del[k] * max_span_samples));
-            out_delays[k] = std::max(out_delays[k - 1] + 1, std::min(d, 64));
+            out_delays[k] = std::clamp(d, min_allowed, std::max(min_allowed, max_allowed));
         }
     }
 

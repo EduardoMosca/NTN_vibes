@@ -64,6 +64,8 @@ private:
     std::uint32_t rng_seed_ = 0xA5A55A5Au;
     std::string device_name_;
     bool pending_ = false;
+    Cf32* pending_out_dst_ = nullptr;
+    std::size_t pending_count_ = 0;
 
 #ifdef NTN_HAS_OPENCL
     cl_context context_ = nullptr; // owned by shared runtime singleton
@@ -72,6 +74,10 @@ private:
     cl_kernel kernel_ = nullptr;
     cl_mem ring_buf_ = nullptr;
     cl_mem out_buf_ = nullptr;
+    cl_mem in_stage_buf_ = nullptr;
+    cl_mem out_stage_buf_ = nullptr;
+    Cf32* in_stage_ptr_ = nullptr;
+    Cf32* out_stage_ptr_ = nullptr;
 #endif
 };
 

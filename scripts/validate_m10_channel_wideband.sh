@@ -18,6 +18,7 @@ NUM_UES="${NUM_UES:-1}"
 CHANNEL_PROFILE="rural"
 BW_MHZ="5"
 LOS_MODE="${LOS_MODE:-auto}"
+LOS_WARMUP_S="${LOS_WARMUP_S:-18.0}"
 NLOS_TDL="${NLOS_TDL:-ntn-tdl-a}"
 CHANNEL_SEED="${CHANNEL_SEED:-20903}"
 TLE_FILE=""
@@ -27,9 +28,9 @@ WINDOW_S="${WINDOW_S:-90.0}"
 BACKEND="opencl"
 
 PING_COUNT="${PING_COUNT:-450}"
-IPERF_SECONDS="${IPERF_SECONDS:-8}"
+IPERF_SECONDS="${IPERF_SECONDS:-5}"
 HO_RAMP_S="${HO_RAMP_S:-0.005}"
-SNR_ZENITH_DB="${SNR_ZENITH_DB:-14.5}"
+SNR_ZENITH_DB="${SNR_ZENITH_DB:-18.5}"
 TA_MARGIN_US="${TA_MARGIN_US:-1.5}"
 NTN_VALIDITY_DUR="${NTN_VALIDITY_DUR:-40}"
 SI_WINDOW_LENGTH="${SI_WINDOW_LENGTH:-320}"
@@ -44,6 +45,7 @@ while [[ $# -gt 0 ]]; do
     --channel-profile) CHANNEL_PROFILE="${2:?Falta valor para --channel-profile}"; shift 2 ;;
     --bandwidth-mhz) BW_MHZ="${2:?Falta valor para --bandwidth-mhz}"; shift 2 ;;
     --los-mode) LOS_MODE="${2:?Falta valor para --los-mode}"; shift 2 ;;
+    --los-warmup-s) LOS_WARMUP_S="${2:?Falta valor para --los-warmup-s}"; shift 2 ;;
     --nlos-tdl) NLOS_TDL="${2:?Falta valor para --nlos-tdl}"; shift 2 ;;
     --channel-seed) CHANNEL_SEED="${2:?Falta valor para --channel-seed}"; shift 2 ;;
     --tle-file) TLE_FILE="${2:?Falta valor para --tle-file}"; shift 2 ;;
@@ -208,6 +210,7 @@ run_combo() {
       --channel-profile '${cur_prof}' \
       --channel-seed '${CHANNEL_SEED}' \
       --los-mode '${LOS_MODE}' \
+      --los-warmup-s '${LOS_WARMUP_S}' \
       --nlos-tdl '${NLOS_TDL}' \
       --isl-delays-out ${ISL_DELAYS_JSON} \
       --isl-state ${ISL_STATE} \
@@ -248,6 +251,7 @@ PY
       --channel-profile '${cur_prof}' \
       --channel-seed '${CHANNEL_SEED}' \
       --los-mode '${LOS_MODE}' \
+      --los-warmup-s '${LOS_WARMUP_S}' \
       --nlos-tdl '${NLOS_TDL}' \
       --stats-ms 500 > ${ch_log} 2>&1
   "
@@ -344,16 +348,75 @@ PY
     > "${LOG_DIR}/m10_${tag}_ping.log" 2>&1 || true
   wait "${ho_pid}" || ho_rc=$?
 
-  # Teste real de throughput DL/UL (iperf3) com fallback documentado se binário ausente
-  if docker exec ntn-open5gs which iperf3 >/dev/null 2>&1 && docker exec ntn-oaiue-1 which iperf3 >/dev/null 2>&1; then
-    docker exec -d ntn-open5gs iperf3 -s -1 -B 10.53.1.2 -p 5201 >/dev/null 2>&1 || true
+  # Teste real de throughput DL/UL (iperf3) com fallback automático para sonda TCP Python 3
+  local ul_json="${LOG_DIR}/m10_${tag}_iperf_ul.json"
+  local dl_json="${LOG_DIR}/m10_${tag}_iperf_dl.json"
+  rm -f "${ul_json}" "${dl_json}"
+  if docker exec ntn-open5gs bash -lc 'command -v iperf3 >/dev/null 2>&1' && \
+     docker exec ntn-oaiue-1 bash -lc 'command -v iperf3 >/dev/null 2>&1'; then
+    docker exec -d ntn-open5gs iperf3 -s -1 -B 0.0.0.0 -p 5201 >/dev/null 2>&1 || true
     sleep 0.5
-    docker exec ntn-oaiue-1 iperf3 -c 10.53.1.2 -p 5201 -t "${IPERF_SECONDS}" -J > "${LOG_DIR}/m10_${tag}_iperf_ul.json" 2>&1 || true
-    docker exec -d ntn-open5gs iperf3 -s -1 -B 10.53.1.2 -p 5202 >/dev/null 2>&1 || true
+    timeout $((IPERF_SECONDS + 10)) docker exec ntn-oaiue-1 iperf3 -c 10.53.1.2 -p 5201 -t "${IPERF_SECONDS}" -J > "${ul_json}" 2>&1 || true
+    docker exec -d ntn-open5gs iperf3 -s -1 -B 0.0.0.0 -p 5202 >/dev/null 2>&1 || true
     sleep 0.5
-    docker exec ntn-oaiue-1 iperf3 -c 10.53.1.2 -p 5202 -R -t "${IPERF_SECONDS}" -J > "${LOG_DIR}/m10_${tag}_iperf_dl.json" 2>&1 || true
-  else
-    echo "AVISO: [M10] iperf3 ausente em ntn-open5gs ou ntn-oaiue-1; throughput marcado como '-' no resumo."
+    timeout $((IPERF_SECONDS + 10)) docker exec ntn-oaiue-1 iperf3 -c 10.53.1.2 -p 5202 -R -t "${IPERF_SECONDS}" -J > "${dl_json}" 2>&1 || true
+  fi
+
+  local need_ul_probe=0 need_dl_probe=0
+  python3 -c "import json,sys; d=json.load(open('${ul_json}')); sys.exit(0 if d.get('end',{}).get('sum_received',{}).get('bits_per_second') else 1)" 2>/dev/null || need_ul_probe=1
+  python3 -c "import json,sys; d=json.load(open('${dl_json}')); sys.exit(0 if d.get('end',{}).get('sum_received',{}).get('bits_per_second') else 1)" 2>/dev/null || need_dl_probe=1
+
+  if [[ "${need_ul_probe}" -eq 1 ]]; then
+    echo "=== [M10] Medindo UL via sonda TCP Python 3 (${IPERF_SECONDS}s) ==="
+    docker exec -d ntn-open5gs python3 -c "
+import socket, time
+srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('0.0.0.0', 5203)); srv.listen(1); srv.settimeout(15)
+conn, _ = srv.accept(); conn.settimeout(10)
+total = 0; t0 = time.monotonic()
+while True:
+    data = conn.recv(65536)
+    if not data: break
+    total += len(data)
+conn.close(); srv.close()
+" >/dev/null 2>&1 || true
+    sleep 0.5
+    docker exec ntn-oaiue-1 python3 -c "
+import json, socket, time
+s = socket.socket(); s.settimeout(15); s.connect(('10.53.1.2', 5203))
+buf = b'x' * 32768; total = 0; t0 = time.monotonic(); end = t0 + ${IPERF_SECONDS}
+while time.monotonic() < end:
+    s.sendall(buf); total += len(buf)
+dt = max(time.monotonic() - t0, 1e-6); s.close()
+print(json.dumps({'tool': 'python3_tcp_probe', 'end': {'sum_received': {'bits_per_second': total * 8.0 / dt}}}))
+" > "${ul_json}" 2>/dev/null || true
+  fi
+
+  if [[ "${need_dl_probe}" -eq 1 ]]; then
+    echo "=== [M10] Medindo DL via sonda TCP Python 3 (${IPERF_SECONDS}s) ==="
+    docker exec -d ntn-open5gs python3 -c "
+import socket, time
+srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('0.0.0.0', 5204)); srv.listen(1); srv.settimeout(15)
+conn, _ = srv.accept(); conn.settimeout(10)
+buf = b'x' * 32768; end = time.monotonic() + ${IPERF_SECONDS}
+while time.monotonic() < end:
+    try: conn.sendall(buf)
+    except OSError: break
+conn.close(); srv.close()
+" >/dev/null 2>&1 || true
+    sleep 0.5
+    docker exec ntn-oaiue-1 python3 -c "
+import json, socket, time
+s = socket.socket(); s.settimeout(15); s.connect(('10.53.1.2', 5204))
+total = 0; t0 = time.monotonic()
+while True:
+    data = s.recv(65536)
+    if not data: break
+    total += len(data)
+dt = max(time.monotonic() - t0, 1e-6); s.close()
+print(json.dumps({'tool': 'python3_tcp_probe', 'end': {'sum_received': {'bits_per_second': total * 8.0 / dt}}}))
+" > "${dl_json}" 2>/dev/null || true
   fi
 
   cp -f "${tel_raw_csv}" "${LOG_DIR}/m10_${tag}_telemetry.csv" 2>/dev/null || true

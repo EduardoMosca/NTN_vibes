@@ -2,6 +2,7 @@
 #include "ntn_link_budget.hpp"
 #include "opencl_leo_dsp.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <gtest/gtest.h>
 #include <vector>
@@ -83,17 +84,75 @@ TEST(Tr38811ProfilesTest, MarkovLosNlosAndTdlSwitching) {
     const auto ev_nlos_c = ntn::evaluate_ntn_link_budget(40.0, 0.0, cfg, ntn::LosState::Nlos, 0.0);
     EXPECT_EQ(ev_nlos_c.tdl_active, ntn::TdlProfile::NtnTdlC);
 
-    // Normalização de potência unitária dos 3 perfis TDL.
+    // Normalização de potência unitária e segurança de CP normal (< 3.5 us < 4.69 us) em 5/10/20 MHz.
     ntn::NtnTdlDFader fader(0x99u);
     std::array<int, 4> d{};
-    for (auto prof : {ntn::TdlProfile::NtnTdlD, ntn::TdlProfile::NtnTdlA, ntn::TdlProfile::NtnTdlC}) {
-        const auto taps = fader.step_profile(0.01, prof, 8.0, 12000.0, 30.72e6, 250.0, d);
-        double pwr = 0.0;
-        for (const auto& h : taps) pwr += std::norm(h);
-        EXPECT_NEAR(pwr, 1.0, 1e-4);
-        EXPECT_LT(d[0], d[1]);
-        EXPECT_LT(d[1], d[2]);
-        EXPECT_LT(d[2], d[3]);
+    for (double srate : {7.68e6, 15.36e6, 30.72e6}) {
+        for (auto prof : {ntn::TdlProfile::NtnTdlD, ntn::TdlProfile::NtnTdlA, ntn::TdlProfile::NtnTdlC}) {
+            const auto taps = fader.step_profile(0.01, prof, 8.0, 12000.0, srate, 380.0, d);
+            double pwr = 0.0;
+            for (const auto& h : taps) pwr += std::norm(h);
+            EXPECT_NEAR(pwr, 1.0, 1e-4);
+            EXPECT_EQ(d[0], 0);
+            EXPECT_LT(d[0], d[1]);
+            EXPECT_LT(d[1], d[2]);
+            EXPECT_LT(d[2], d[3]);
+            EXPECT_LE(static_cast<double>(d[3]) / srate, 3.5e-6 + 1e-12);
+        }
+    }
+}
+
+TEST(Tr38811ProfilesTest, WarmupAndPerProfileCorrTime) {
+    EXPECT_DOUBLE_EQ(ntn::tr38811_los_corr_time_s(ntn::NtnProfile::Rural), 0.5);
+    EXPECT_DOUBLE_EQ(ntn::tr38811_los_corr_time_s(ntn::NtnProfile::Suburban), 1.0);
+    EXPECT_DOUBLE_EQ(ntn::tr38811_los_corr_time_s(ntn::NtnProfile::Urban), 2.0);
+    EXPECT_DOUBLE_EQ(ntn::tr38811_los_corr_time_s(ntn::NtnProfile::DenseUrban), 3.0);
+
+    // Warmup de 18 s força LOS mesmo em dense-urban a 10° (P_LOS = 24.6%).
+    ntn::Tr38811ChannelState st_warm(0x777u, 0.0, 2.0, 15.0, 18.0);
+    for (int i = 0; i < 180; ++i) {
+        st_warm.step(0.1, 10.0, ntn::NtnProfile::DenseUrban, ntn::LosMode::Auto);
+        EXPECT_TRUE(st_warm.in_warmup());
+        EXPECT_EQ(st_warm.los_state(), ntn::LosState::Los);
+        EXPECT_DOUBLE_EQ(st_warm.clutter_loss_db(), 0.0);
+    }
+    // Após warmup, transição estocástica começa.
+    int nlos_after = 0;
+    for (int i = 0; i < 600; ++i) {
+        st_warm.step(0.1, 10.0, ntn::NtnProfile::DenseUrban, ntn::LosMode::Auto);
+        EXPECT_FALSE(st_warm.in_warmup());
+        if (st_warm.los_state() == ntn::LosState::Nlos) ++nlos_after;
+    }
+    EXPECT_GT(nlos_after, 100);
+
+    // Modo NLOS explícito ignora warmup.
+    ntn::Tr38811ChannelState st_nlos(0x888u, 0.0, 2.0, 15.0, 18.0);
+    st_nlos.step(0.1, 50.0, ntn::NtnProfile::Rural, ntn::LosMode::Nlos);
+    EXPECT_FALSE(st_nlos.in_warmup());
+    EXPECT_EQ(st_nlos.los_state(), ntn::LosState::Nlos);
+
+    // Rural 50° (tau=0.5s): P_LOS estacionário ≈ 0.935 com rajadas NLOS curtas.
+    ntn::Tr38811ChannelState st_rural(0x20903u, 0.0, 2.0, 15.0, 0.0);
+    int los_cnt = 0;
+    int nlos_runs = 0;
+    int nlos_samples = 0;
+    ntn::LosState prev = ntn::LosState::Los;
+    constexpr int kSteps = 6000;
+    for (int i = 0; i < kSteps; ++i) {
+        st_rural.step(0.1, 50.0, ntn::NtnProfile::Rural, ntn::LosMode::Auto);
+        if (st_rural.los_state() == ntn::LosState::Los) {
+            ++los_cnt;
+        } else {
+            ++nlos_samples;
+            if (i == 0 || prev == ntn::LosState::Los) ++nlos_runs;
+        }
+        prev = st_rural.los_state();
+    }
+    const double emp_plos = static_cast<double>(los_cnt) / static_cast<double>(kSteps);
+    EXPECT_NEAR(emp_plos, 0.935, 0.04);
+    if (nlos_runs > 0) {
+        const double mean_burst_s = (static_cast<double>(nlos_samples) * 0.1) / static_cast<double>(nlos_runs);
+        EXPECT_LT(mean_burst_s, 1.2);
     }
 }
 
@@ -102,15 +161,15 @@ TEST(Tr38811ProfilesTest, CpuVsOpenClParityWideband) {
         GTEST_SKIP() << "OpenCL GPU unavailable in this environment";
     }
     const double srate = 30.72e6; // 20 MHz
-    const std::size_t n = 4096;
-    const std::size_t max_d = 1024;
+    const std::size_t n = 30720; // 1 ms completo a 30.72 Msps (exercita staging pinned)
+    const std::size_t max_d = 4096;
     ntn::LeoChannelParams init{128.35, 18500.0, 0.72f, 0.0f};
     ntn::NtnTdlDFader fader(0x42u);
     std::array<int, 4> delays{};
     const auto taps = fader.step_profile(0.001, ntn::TdlProfile::NtnTdlA, -100.0, 18500.0, srate, 250.0, delays);
 
     ntn::DynamicLeoDsp cpu(srate, max_d, init);
-    ntn::OpenCLLeoDsp gpu(srate, max_d, 8192, init, NTN_KERNEL_PATH);
+    ntn::OpenCLLeoDsp gpu(srate, max_d, 65536, init, NTN_KERNEL_PATH);
     cpu.update_fast_params(0.0f, true, taps, delays);
     gpu.update_fast_params(0.0f, true, taps, delays);
 
@@ -132,6 +191,16 @@ TEST(Tr38811ProfilesTest, CpuVsOpenClParityWideband) {
     const double rmse = std::sqrt(sq_err / static_cast<double>(n));
     EXPECT_LT(rmse, 1e-3);
     EXPECT_LT(max_err, 5e-3);
+
+    // Smoke de vazão OpenCL em blocos de 1 ms (30.72 Msps).
+    constexpr int kIters = 100;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i) {
+        gpu.process(in.data(), out_gpu.data(), n);
+    }
+    const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double eff_msps = (static_cast<double>(kIters) * static_cast<double>(n) / dt_s) * 1.0e-6;
+    EXPECT_GT(eff_msps, 30.72);
 }
 
 } // namespace

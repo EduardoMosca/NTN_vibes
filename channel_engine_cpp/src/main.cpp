@@ -208,10 +208,12 @@ void run_direction(void* zmq_ctx,
 
     std::vector<ntn::Cf32> buf;
     std::uint64_t last_tel_seq = UINT64_MAX;
-    ntn::ActiveSymbolRmsTracker rms_tracker;
+    const std::size_t rms_sym_len = std::max<std::size_t>(64, samples_per_ms / 14);
+    ntn::ActiveSymbolRmsTracker rms_tracker(rms_sym_len);
     const std::uint32_t base_seed = cfg.link_budget.channel_seed ^ (is_dl ? 0x1111u : 0x2222u);
     ntn::NtnTdlDFader fader(base_seed);
-    ntn::Tr38811ChannelState ch_state(base_seed ^ 0xA3C5u);
+    ntn::Tr38811ChannelState ch_state(base_seed ^ 0xA3C5u, 0.0, 2.0,
+                                     cfg.link_budget.sf_clamp_db, cfg.link_budget.los_warmup_s);
     ntn::LinkBudgetEval last_eval = ntn::evaluate_ntn_link_budget(90.0, cfg.link_budget.altitude_m, cfg.link_budget);
     double last_doppler_hz = 0.0;
     const bool tdl_on = (cfg.link_budget.tdl_profile != ntn::TdlProfile::None);
@@ -381,6 +383,7 @@ void print_usage(const char* prog) {
               << "  --channel-profile <p>   TR 38.811 profile: rural|suburban|urban|dense-urban (enables Markov LOS/NLOS + AR(1) SF)\n"
               << "  --channel-seed <int>    Deterministic seed for TR 38.811 fading/Markov/SF (default: 20903)\n"
               << "  --los-mode <m>          auto|los|nlos (default: auto)\n"
+              << "  --los-warmup-s <s>      Initial LOS warmup window for attach (default: 18.0)\n"
               << "  --nlos-tdl <p>          ntn-tdl-a|ntn-tdl-c (default: ntn-tdl-a)\n"
               << "  --tdl-profile <p>       none|auto|ntn-tdl-d|ntn-tdl-a|ntn-tdl-c (default: none)\n"
               << "  --altitude-km <km>      Reference LEO altitude in km (default: 600.0)\n"
@@ -432,6 +435,7 @@ Config parse_args(int argc, char** argv) {
         }
         else if (arg == "--channel-seed") cfg.link_budget.channel_seed = static_cast<std::uint32_t>(std::stoul(next()));
         else if (arg == "--los-mode") cfg.link_budget.los_mode = ntn::parse_los_mode(next());
+        else if (arg == "--los-warmup-s") cfg.link_budget.los_warmup_s = std::stod(next());
         else if (arg == "--nlos-tdl") cfg.link_budget.nlos_tdl_profile = ntn::parse_tdl_profile(next());
         else if (arg == "--tdl-profile") cfg.link_budget.tdl_profile = ntn::parse_tdl_profile(next());
         else if (arg == "--altitude-km") cfg.link_budget.altitude_m = std::stod(next()) * 1000.0;
@@ -495,6 +499,14 @@ struct Cf32RingQueue {
             std::memcpy(dst + first, buf.data(), (take - first) * sizeof(ntn::Cf32));
         }
         head = (head + take) % cap;
+        count -= take;
+        return take;
+    }
+
+    std::size_t discard(std::size_t max_n) {
+        const std::size_t take = std::min(max_n, count);
+        if (take == 0) return 0;
+        head = (head + take) % buf.size();
         count -= take;
         return take;
     }
@@ -786,7 +798,12 @@ int main(int argc, char** argv) {
                 std::vector<std::vector<bool>> has_prev(static_cast<std::size_t>(n_ues), std::vector<bool>(static_cast<std::size_t>(n_sats), false));
                 std::vector<std::vector<double>> prev_d(static_cast<std::size_t>(n_ues), std::vector<double>(static_cast<std::size_t>(n_sats), 0.0));
                 std::vector<std::vector<double>> prev_f(static_cast<std::size_t>(n_ues), std::vector<double>(static_cast<std::size_t>(n_sats), 0.0));
-                std::vector<ntn::ActiveSymbolRmsTracker> rms_dl(static_cast<std::size_t>(n_ues));
+                const std::size_t rms_sym_len = std::max<std::size_t>(64, samples_per_ms / 14);
+                std::vector<ntn::ActiveSymbolRmsTracker> rms_dl;
+                rms_dl.reserve(static_cast<std::size_t>(n_ues));
+                for (int u = 0; u < n_ues; ++u) {
+                    rms_dl.emplace_back(rms_sym_len);
+                }
 
                 for (int u = 0; u < n_ues; ++u) {
                     const auto ui = static_cast<std::size_t>(u);
@@ -808,7 +825,8 @@ int main(int argc, char** argv) {
                         cpu_dsps[ui][static_cast<std::size_t>(r)] = std::move(c);
                         gpu_dsps[ui][static_cast<std::size_t>(r)] = std::move(g);
                         faders[ui].emplace_back(seed ^ 0x101u);
-                        ch_states[ui].emplace_back(seed ^ 0xA3C5u);
+                        ch_states[ui].emplace_back(seed ^ 0xA3C5u, 0.0, 2.0,
+                                                   cfg.link_budget.sf_clamp_db, cfg.link_budget.los_warmup_s);
                     }
                 }
 
@@ -971,8 +989,8 @@ int main(int argc, char** argv) {
                 std::vector<int> ue_poll_idx(static_cast<std::size_t>(n_ues));
                 std::vector<bool> ue_req_got(static_cast<std::size_t>(n_ues), false);
 
+                std::uint64_t dl_block_idx = 0;
                 while (g_running.load(std::memory_order_relaxed)) {
-                    const auto t0 = Clock::now();
                     // 1) Prefetch sobreposto: puxa bloco alinhado dos gNBs enquanto os UEs processam o bloco anterior.
                     bool ok = true;
                     auto any_empty = [&]() {
@@ -1016,6 +1034,7 @@ int main(int argc, char** argv) {
                     }
                     if (!ok || !g_running.load(std::memory_order_relaxed)) break;
 
+                    const auto t0 = Clock::now();
                     std::size_t n = kMaxMixBlock;
                     for (int r = 0; r < rf_count; ++r) n = std::min(n, dl_qs[static_cast<std::size_t>(r)].size());
                     if (!logged_first_mix && n > 0) {
@@ -1169,10 +1188,6 @@ int main(int argc, char** argv) {
                     }
 
                     if (n > 0) {
-                        for (int r = 0; r < rf_count; ++r) {
-                            dl_qs[static_cast<std::size_t>(r)].pop(raw_sat_bufs[static_cast<std::size_t>(r)].data(), n);
-                        }
-                        const double dt_s = static_cast<double>(n) / cfg.srate_hz;
                         auto is_active_rf = [&](int u, int r) -> bool {
                             const auto ui = static_cast<std::size_t>(u);
                             const auto si = static_cast<std::size_t>(rf_sat_0idx[static_cast<std::size_t>(r)]);
@@ -1180,6 +1195,34 @@ int main(int argc, char** argv) {
                             if (n_sats >= 3) return (*shared_vis)[ui][si].load(std::memory_order_relaxed);
                             return true;
                         };
+
+                        for (int r = 0; r < rf_count; ++r) {
+                            bool any_ue_active = false;
+                            for (int u = 0; u < n_ues; ++u) {
+                                if (is_active_rf(u, r)) { any_ue_active = true; break; }
+                            }
+                            if (any_ue_active) {
+                                dl_qs[static_cast<std::size_t>(r)].pop(raw_sat_bufs[static_cast<std::size_t>(r)].data(), n);
+                            } else {
+                                dl_qs[static_cast<std::size_t>(r)].discard(n);
+                            }
+                        }
+
+                        // Prefetch imediato: sobrepõe geração do próximo subquadro nos gNBs com OpenCL DSP e UEs.
+                        if (g_running.load(std::memory_order_relaxed)) {
+                            unsigned char dummy = 0;
+                            for (int r = 0; r < rf_count; ++r) {
+                                const auto ri = static_cast<std::size_t>(r);
+                                if (!req_inflight[ri] && dl_qs[ri].size() == 0) {
+                                    if (zmq_send(req_socks[ri], &dummy, 1, 0) < 0) { ok = false; break; }
+                                    req_inflight[ri] = true;
+                                }
+                            }
+                            if (!ok) break;
+                        }
+
+                        const double dt_s = static_cast<double>(n) / cfg.srate_hz;
+                        const bool update_rms = (dl_block_idx < 20 || (dl_block_idx % 10 == 0));
 
                         // Atualiza parâmetros rápidos (RMS/AWGN/TDL-D) apenas para pares ativos.
                         for (int u = 0; u < n_ues; ++u) {
@@ -1192,7 +1235,9 @@ int main(int argc, char** argv) {
                                         const auto ri = static_cast<std::size_t>(r);
                                         const auto si = static_cast<std::size_t>(rf_sat_0idx[ri]);
                                         if (is_active_rf(u, r)) {
-                                            rms_dl[ui].update(raw_sat_bufs[ri].data(), n);
+                                            if (update_rms) {
+                                                rms_dl[ui].update(raw_sat_bufs[ri].data(), n);
+                                            }
                                             w_sq_sum += weights[ui][si] * weights[ui][si];
                                         }
                                     }
@@ -1271,16 +1316,35 @@ int main(int argc, char** argv) {
                         // Mixa saída DL isolada por UE respeitando sum_s w[u][s] <= 1.0.
                         for (int u = 0; u < n_ues; ++u) {
                             const auto ui = static_cast<std::size_t>(u);
+                            int active_cnt = 0;
+                            int only_r = -1;
                             std::fill(mix_ptrs.begin(), mix_ptrs.end(), nullptr);
                             for (int r = 0; r < rf_count; ++r) {
                                 const auto ri = static_cast<std::size_t>(r);
                                 const auto si = static_cast<std::size_t>(rf_sat_0idx[ri]);
                                 if (is_active_rf(u, r)) {
                                     mix_ptrs[si] = ue_sat_out[ui][ri].data();
+                                    ++active_cnt;
+                                    only_r = r;
                                 }
                             }
-                            if (rf_count == n_sats && n_sats == 2 &&
-                                weights[ui][0] > 1e-6f && weights[ui][1] > 1e-6f) {
+                            if (active_cnt == 0) {
+                                std::fill_n(mixed_ues[ui].begin(), n, ntn::Cf32{0.0f, 0.0f});
+                            } else if (active_cnt == 1) {
+                                const auto ri = static_cast<std::size_t>(only_r);
+                                const auto si = static_cast<std::size_t>(rf_sat_0idx[ri]);
+                                const float w = weights[ui][si];
+                                if (std::fabs(w - 1.0f) <= 1e-6f) {
+                                    std::memcpy(mixed_ues[ui].data(), ue_sat_out[ui][ri].data(), n * sizeof(ntn::Cf32));
+                                } else {
+                                    const ntn::Cf32* src = ue_sat_out[ui][ri].data();
+                                    ntn::Cf32* dst = mixed_ues[ui].data();
+                                    for (std::size_t i = 0; i < n; ++i) {
+                                        dst[i] = src[i] * w;
+                                    }
+                                }
+                            } else if (rf_count == n_sats && n_sats == 2 &&
+                                       weights[ui][0] > 1e-6f && weights[ui][1] > 1e-6f) {
                                 ntn::mix_dual_sat_dl(ue_sat_out[ui][0].data(), ue_sat_out[ui][1].data(),
                                                      mixed_ues[ui].data(), n, {weights[ui][0], weights[ui][1]});
                             } else if (rf_count == n_sats && n_sats == 3 &&
@@ -1291,6 +1355,7 @@ int main(int argc, char** argv) {
                                 ntn::mix_nsat_dl(mix_ptrs, weights[ui], mixed_ues[ui].data(), n);
                             }
                         }
+                        ++dl_block_idx;
                     }
 
                     const auto dsp_us = static_cast<std::uint64_t>(
@@ -1443,10 +1508,12 @@ int main(int argc, char** argv) {
                         any_cpu_ul = true;
                     }
                     faders_ul.emplace_back(fader_seed);
-                    ch_states_ul.emplace_back(ul_seed ^ 0x5C3Au);
+                    ch_states_ul.emplace_back(ul_seed ^ 0x5C3Au, 0.0, 2.0,
+                                              cfg.link_budget.sf_clamp_db, cfg.link_budget.los_warmup_s);
                 }
                 ParallelTaskPool ul_cpu_pool(any_cpu_ul ? n_ues : 1);
-                ntn::ActiveSymbolRmsTracker rms_ul;
+                const std::size_t rms_sym_len_ul = std::max<std::size_t>(64, samples_per_ms / 14);
+                ntn::ActiveSymbolRmsTracker rms_ul(rms_sym_len_ul);
                 const bool tdl_on = (cfg.link_budget.tdl_profile != ntn::TdlProfile::None);
 
                 void* rep = zmq_socket(zmq_ctx, ZMQ_REP);
@@ -1477,6 +1544,7 @@ int main(int argc, char** argv) {
                 log_line("[MULTI-UL-SAT" + std::to_string(sat_idx) + "] REP bound: " + rep_ep +
                          " (summing " + std::to_string(n_ues) + " UE(s), backend=" + ul_backend_tag + ")");
 
+                std::uint64_t ul_block_idx = 0;
                 while (g_running.load(std::memory_order_relaxed)) {
                     zmq_pollitem_t it{rep, 0, ZMQ_POLLIN, 0};
                     int rc = zmq_poll(&it, 1, 50);
@@ -1485,6 +1553,14 @@ int main(int argc, char** argv) {
                     int rn = zmq_msg_recv(&req, rep, 0);
                     zmq_msg_close(&req);
                     if (rn < 0) break;
+
+                    const auto si = static_cast<std::size_t>(sat_idx - 1);
+                    for (int u = 0; u < n_ues; ++u) {
+                        const auto ui = static_cast<std::size_t>(u);
+                        const float w_sat = (*shared_weights)[ui][si].load(std::memory_order_relaxed);
+                        const bool vis_sat = (*shared_vis)[ui][si].load(std::memory_order_relaxed);
+                        active_mask[ui] = (n_sats < 3) ? (w_sat > 1e-6f) : (vis_sat && w_sat > 1e-6f);
+                    }
 
                     const auto t0 = Clock::now();
                     std::size_t got = 0;
@@ -1505,7 +1581,12 @@ int main(int argc, char** argv) {
                             got = std::min(got, my_qs[static_cast<std::size_t>(u)]->size());
                         }
                         for (int u = 0; u < n_ues; ++u) {
-                            my_qs[static_cast<std::size_t>(u)]->pop(chunks[static_cast<std::size_t>(u)].data(), got);
+                            const auto ui = static_cast<std::size_t>(u);
+                            if (active_mask[ui]) {
+                                my_qs[ui]->pop(chunks[ui].data(), got);
+                            } else {
+                                my_qs[ui]->discard(got);
+                            }
                         }
                     }
                     ul_cv->notify_all();
@@ -1514,8 +1595,6 @@ int main(int argc, char** argv) {
                         log_line("[MULTI-UL-SAT" + std::to_string(sat_idx) + "] First real UE UL block sent: n=" + std::to_string(got));
                         logged_first_ul = true;
                     }
-
-                    const auto si = static_cast<std::size_t>(sat_idx - 1);
                     if (tel_ptr) {
                         const auto tel = tel_ptr->latest();
                         if (tel.valid && tel.seq != last_seq) {
@@ -1577,22 +1656,23 @@ int main(int argc, char** argv) {
                     }
 
                     std::size_t active_ues = 0;
+                    int only_active_u = -1;
+                    const bool update_rms_ul = (ul_block_idx < 20 || (ul_block_idx % 10 == 0));
                     for (int u = 0; u < n_ues; ++u) {
                         const auto ui = static_cast<std::size_t>(u);
-                        const float w_sat = (*shared_weights)[ui][si].load(std::memory_order_relaxed);
-                        const bool vis_sat = (*shared_vis)[ui][si].load(std::memory_order_relaxed);
-                        const bool is_active = (n_sats < 3) ? (w_sat > 1e-6f) : (vis_sat && w_sat > 1e-6f);
-                        active_mask[ui] = is_active;
+                        const bool is_active = active_mask[ui];
                         if (!is_active) {
                             if (gpu_dsps[ui]) gpu_dsps[ui]->advance_phase_only(got);
                             else cpu_dsps[ui]->advance_phase_only(got);
                             continue;
                         }
-                        if (cfg.link_budget.enabled) {
+                        if (cfg.link_budget.enabled && update_rms_ul) {
                             rms_ul.update(chunks[ui].data(), got);
                         }
                         ++active_ues;
+                        only_active_u = u;
                     }
+                    ++ul_block_idx;
 
                     const ntn::Cf32* send_ptr = zero_buf.data();
                     if (active_ues > 0) {
@@ -1651,15 +1731,19 @@ int main(int argc, char** argv) {
                             }
                         }
 
-                        std::fill_n(sum_buf.begin(), got, ntn::Cf32{0.0f, 0.0f});
-                        for (int u = 0; u < n_ues; ++u) {
-                            const auto ui = static_cast<std::size_t>(u);
-                            if (!active_mask[ui]) continue;
-                            for (std::size_t i = 0; i < got; ++i) {
-                                sum_buf[i] += tmp_bufs[ui][i];
+                        if (active_ues == 1 && only_active_u >= 0) {
+                            send_ptr = tmp_bufs[static_cast<std::size_t>(only_active_u)].data();
+                        } else {
+                            std::fill_n(sum_buf.begin(), got, ntn::Cf32{0.0f, 0.0f});
+                            for (int u = 0; u < n_ues; ++u) {
+                                const auto ui = static_cast<std::size_t>(u);
+                                if (!active_mask[ui]) continue;
+                                for (std::size_t i = 0; i < got; ++i) {
+                                    sum_buf[i] += tmp_bufs[ui][i];
+                                }
                             }
+                            send_ptr = sum_buf.data();
                         }
-                        send_ptr = sum_buf.data();
                     }
 
                     zmq_msg_t out_msg;

@@ -101,11 +101,22 @@ class TestTr38811PythonParity(unittest.TestCase):
         self.assertIn(s0["los_state"], ("LOS", "NLOS"))
         self.assertIn(s0["tdl_active"], ("NTN-TDL-D", "NTN-TDL-A"))
 
-        tr_nlos = ltp._Tr38811MarkovTracker("urban", "nlos", "ntn-tdl-c", seed=7)
+        tr_nlos = ltp._Tr38811MarkovTracker("urban", "nlos", "ntn-tdl-c", seed=7, los_warmup_s=18.0)
         sn = tr_nlos.step(0.1, 40.0)
         self.assertEqual(sn["los_state"], "NLOS")
         self.assertEqual(sn["tdl_active"], "NTN-TDL-C")
+        self.assertEqual(sn["in_warmup"], 0)
         self.assertAlmostEqual(float(sn["clutter_loss_db"]), 27.7, places=2)
+
+        tr_warm = ltp._Tr38811MarkovTracker("dense-urban", "auto", "ntn-tdl-a", seed=11, los_warmup_s=18.0)
+        for _ in range(180):
+            sw = tr_warm.step(0.1, 10.0)
+            self.assertEqual(sw["los_state"], "LOS")
+            self.assertEqual(sw["in_warmup"], 1)
+        sw_post = tr_warm.step(0.1, 10.0)
+        self.assertEqual(sw_post["in_warmup"], 0)
+        self.assertEqual(ltp._TR38811_TAU_LOS_S["rural"], 0.5)
+        self.assertEqual(ltp._TR38811_TAU_LOS_S["dense-urban"], 3.0)
 
 
 class TestM10MetricsExtractor(unittest.TestCase):
@@ -156,6 +167,59 @@ class TestM10MetricsExtractor(unittest.TestCase):
             rows = m10.aggregate_m10(log_dir)
             self.assertEqual(len(rows), 1)
             self.assertTrue((log_dir / "m10_comparison.csv").exists())
+
+    def test_oai_dl_chan_cqi_fallback_visible_los_and_python_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ipc_dir = base / "ipc"
+            log_dir = base / "logs"
+            ipc_dir.mkdir()
+            log_dir.mkdir()
+
+            # gNB sem campo mcs= -> aciona fallback para CQI do OAI UE
+            (ipc_dir / "gnb_m10_sat1.log").write_text("PDSCH: rnti=0x4601 tbs=120\n", encoding="utf-8")
+            (ipc_dir / "oaiue_ue1_stdout.log").write_text(
+                "    DL Chan: SSB 0 SINR 19.3 dB RSRP -85 dBm, RI 1 CQI 11 CSI-RS RSRP -85 dBm\n"
+                "    DL Chan: SSB 0 SINR 15.7 dB RSRP -87 dBm, RI 1 CQI 9 CSI-RS RSRP -87 dBm\n"
+                "Initiating RRC re-establishment\n"
+                "    DL Chan: SSB 0 SINR -15.0 dB RSRP -140 dBm, RI 1 CQI: N/A\n",
+                encoding="utf-8",
+            )
+            with (log_dir / "m10_rural_20mhz_telemetry.csv").open("w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["seq", "los_state", "clutter_loss_db", "shadow_fading_db", "tdl_active", "in_warmup", "serving_elev_deg"])
+                # Warmup (deve ser excluído de los_pct pós-warmup)
+                w.writerow([0, "LOS", 0.0, 0.5, "NTN-TDL-D", 1, 55.0])
+                # Relay não visível (elev < 10°, deve ser excluído)
+                w.writerow([1, "NLOS", 20.0, -5.0, "NTN-TDL-A", 0, -25.0])
+                # Pós-warmup visíveis: 3 LOS / 1 NLOS -> 75.0%
+                w.writerow([2, "LOS", 0.0, 0.2, "NTN-TDL-D", 0, 52.0])
+                w.writerow([3, "LOS", 0.0, 0.1, "NTN-TDL-D", 0, 53.0])
+                w.writerow([4, "LOS", 0.0, 0.3, "NTN-TDL-D", 0, 54.0])
+                w.writerow([5, "NLOS", 18.6, -2.1, "NTN-TDL-A", 0, 51.0])
+            (log_dir / "m10_rural_20mhz_iperf_dl.json").write_text(
+                json.dumps({"tool": "python3_tcp_probe", "end": {"sum_received": {"bits_per_second": 91_200_000.0}}}),
+                encoding="utf-8",
+            )
+            (log_dir / "m10_rural_20mhz_iperf_ul.json").write_text(
+                json.dumps({"tool": "python3_tcp_probe", "end": {"sum_received": {"bits_per_second": 24_800_000.0}}}),
+                encoding="utf-8",
+            )
+            (log_dir / "m10_rural_20mhz_channel.log").write_text("[STATS] eff_msps=30.72 sample_slip=0\n", encoding="utf-8")
+            (log_dir / "m10_rural_20mhz_ping.log").write_text(
+                "[100.0] 64 bytes from 10.53.1.2: icmp_seq=1 ttl=60 time=110.0 ms\n", encoding="utf-8"
+            )
+            s = m10.extract_m10_summary("rural", 20, ipc_dir, log_dir, ping_count=1)
+            self.assertAlmostEqual(s["avg_sinr_db"], 17.5, places=2)
+            self.assertAlmostEqual(s["avg_rsrp_dbm"], -86.0, places=2)
+            self.assertAlmostEqual(s["avg_cqi"], 10.0, places=2)
+            self.assertAlmostEqual(s["avg_mcs"], 10.0, places=2)
+            self.assertEqual(s["mcs_source"], "oai_cqi_fallback")
+            self.assertEqual(s["rlf_reestablishments"], 1)
+            self.assertAlmostEqual(s["los_pct"], 75.0, places=2)
+            self.assertAlmostEqual(s["los_pct_all_visible"], 80.0, places=2)
+            self.assertAlmostEqual(s["iperf_dl_mbps"], 91.2, places=2)
+            self.assertAlmostEqual(s["iperf_ul_mbps"], 24.8, places=2)
 
 
 if __name__ == "__main__":

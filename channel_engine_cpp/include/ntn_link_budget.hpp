@@ -38,6 +38,7 @@ enum class LosState {
 
 NtnProfile parse_ntn_profile(std::string_view s);
 const char* ntn_profile_name(NtnProfile p);
+double tr38811_los_corr_time_s(NtnProfile profile);
 TdlProfile parse_tdl_profile(std::string_view s);
 const char* tdl_profile_name(TdlProfile p);
 LosMode parse_los_mode(std::string_view s);
@@ -71,6 +72,7 @@ struct NtnLinkBudgetConfig {
     double min_snr_db = -2.0;
     bool apply_shadow_fading = false; // Habilitado via --channel-profile; mantém M5–M9 inalterados
     double sf_clamp_db = 15.0;
+    double los_warmup_s = 18.0; // Janela inicial em LOS para attach reproduzível (--los-warmup-s)
 };
 
 struct LinkBudgetEval {
@@ -100,11 +102,14 @@ LinkBudgetEval evaluate_ntn_link_budget(double elevation_deg,
 class Tr38811ChannelState {
 public:
     explicit Tr38811ChannelState(std::uint32_t seed = 0x51A7u,
-                                 double los_corr_time_s = 4.0,
+                                 double los_corr_time_s = 0.0,
                                  double sf_corr_time_s = 2.0,
-                                 double sf_clamp_db = 15.0);
+                                 double sf_clamp_db = 15.0,
+                                 double los_warmup_s = 0.0);
 
     void reset(std::uint32_t seed);
+    void set_los_warmup_s(double warmup_s) { los_warmup_s_ = std::max(warmup_s, 0.0); }
+    bool in_warmup() const { return in_warmup_; }
     void step(double dt_s,
               double elevation_deg,
               NtnProfile profile,
@@ -124,6 +129,9 @@ private:
     double los_corr_time_s_;
     double sf_corr_time_s_;
     double sf_clamp_db_;
+    double los_warmup_s_ = 0.0;
+    double elapsed_s_ = 0.0;
+    bool in_warmup_ = false;
     bool initialized_ = false;
     LosState state_ = LosState::Los;
     double shadow_fading_db_ = 0.0;

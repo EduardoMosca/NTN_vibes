@@ -66,28 +66,53 @@ def _interp_tr38811(elev_deg: float, table: tuple[float, ...]) -> float:
     return table[i0] + a * (table[i1] - table[i0])
 
 
+_TR38811_TAU_LOS_S = {
+    "rural": 0.5,
+    "suburban": 1.0,
+    "urban": 2.0,
+    "dense-urban": 3.0,
+}
+
+
 class _Tr38811MarkovTracker:
     """Cadeia de Markov 2 estados (LOS <-> NLOS) + Shadow Fading AR(1) espelho do C++."""
 
-    def __init__(self, profile: str, los_mode: str, nlos_tdl: str, seed: int) -> None:
+    def __init__(
+        self,
+        profile: str,
+        los_mode: str,
+        nlos_tdl: str,
+        seed: int,
+        los_warmup_s: float = 0.0,
+    ) -> None:
         self.profile = profile if profile in _TR38811_PLOS else "rural"
         self.los_mode = los_mode
         self.nlos_tdl = nlos_tdl.upper()
         self.rng = random.Random(seed)
+        self.los_warmup_s = max(float(los_warmup_s), 0.0)
+        self.elapsed_s = 0.0
         self.initialized = False
         self.los_state = "LOS"
         self.sf_db = 0.0
 
     def step(self, dt_s: float, elev_deg: float) -> dict[str, object]:
+        dt = max(float(dt_s), 0.0)
         p_los = _interp_tr38811(elev_deg, _TR38811_PLOS[self.profile]) * 0.01
-        if self.los_mode == "los":
+        warmup_active = (
+            self.los_warmup_s > 0.0
+            and (self.elapsed_s + 1.0e-9) < self.los_warmup_s
+            and self.los_mode != "nlos"
+        )
+        self.elapsed_s += dt
+        if self.los_mode == "los" or warmup_active:
             self.los_state = "LOS"
         elif self.los_mode == "nlos":
             self.los_state = "NLOS"
         elif not self.initialized:
             self.los_state = "LOS" if self.rng.random() < p_los else "NLOS"
         else:
-            p_stay = math.exp(-max(dt_s, 0.0) / 4.0)
+            tau_los = _TR38811_TAU_LOS_S.get(self.profile, 1.0)
+            p_stay = math.exp(-dt / tau_los)
             if self.los_state == "LOS":
                 if self.rng.random() < (1.0 - p_los) * (1.0 - p_stay):
                     self.los_state = "NLOS"
@@ -104,7 +129,7 @@ class _Tr38811MarkovTracker:
             self.sf_db = sigma_sf * z
             self.initialized = True
         else:
-            rho = math.exp(-max(dt_s, 0.0) / 2.0)
+            rho = math.exp(-dt / 2.0)
             self.sf_db = rho * self.sf_db + math.sqrt(max(0.0, 1.0 - rho * rho)) * sigma_sf * z
         self.sf_db = max(-15.0, min(15.0, self.sf_db))
         cl_db = _interp_tr38811(elev_deg, _TR38811_CL_NLOS[self.profile]) if self.los_state == "NLOS" else 0.0
@@ -116,6 +141,7 @@ class _Tr38811MarkovTracker:
             "shadow_fading_db": round(self.sf_db, 3),
             "clutter_loss_db": round(cl_db, 3),
             "tdl_active": tdl_active,
+            "in_warmup": int(warmup_active),
         }
 
 WGS84_A = 6378137.0
@@ -392,6 +418,7 @@ def run_topology_mode(args: argparse.Namespace) -> int:
             "seq", "epoch_ms", "t_pass_s", "elevation_deg", "slant_range_m",
             "one_way_delay_us", "doppler_dl_hz", "doppler_ul_hz", "fspl_dl_db", "isl_delay_ms",
             "channel_profile", "los_state", "p_los", "shadow_fading_db", "clutter_loss_db", "tdl_active",
+            "in_warmup", "serving_elev_deg",
         ]
         for s_cfg in sats_cfg:
             i = int(s_cfg["index"])
@@ -435,7 +462,10 @@ def run_topology_mode(args: argparse.Namespace) -> int:
     t_wall0 = time.monotonic()
     seq = 0
     topic = b"ntn.telemetry.v1"
-    tr_tracker = _Tr38811MarkovTracker(args.channel_profile, args.los_mode, args.nlos_tdl, args.channel_seed)
+    tr_tracker = _Tr38811MarkovTracker(
+        args.channel_profile, args.los_mode, args.nlos_tdl, args.channel_seed,
+        los_warmup_s=args.los_warmup_s,
+    )
 
     try:
         while running:
@@ -558,7 +588,11 @@ def run_topology_mode(args: argparse.Namespace) -> int:
                 except (OSError, ValueError, json.JSONDecodeError):
                     pass
 
-            tr_state = tr_tracker.step(dt_s, serving_legacy["link_metrics"]["elevation_deg"]) if serving_legacy is not None else tr_tracker.step(dt_s, 90.0)
+            visible_elevs = [float(st["elev_deg"]) for st in sats_out if st["visible"]]
+            serving_elev_deg = max(visible_elevs) if visible_elevs else (
+                float(serving_legacy["link_metrics"]["elevation_deg"]) if serving_legacy is not None else 90.0
+            )
+            tr_state = tr_tracker.step(dt_s, serving_elev_deg)
             if serving_legacy is not None:
                 serving_legacy["link_metrics"]["isl_delay_ms"] = round(isl_delay_ms, 3)
                 serving_legacy["link_metrics"].update(tr_state)
@@ -647,6 +681,8 @@ def run_topology_mode(args: argparse.Namespace) -> int:
                     lm0.get("shadow_fading_db", 0.0),
                     lm0.get("clutter_loss_db", 0.0),
                     lm0.get("tdl_active", "NTN-TDL-D"),
+                    lm0.get("in_warmup", 0),
+                    round(serving_elev_deg, 3),
                 ]
                 for st in sats_out:
                     row.extend([st["elev_deg"], round(st["range_km"] * 1000.0, 3), st["doppler_dl_hz"], int(st["visible"])])
@@ -746,6 +782,7 @@ def main() -> int:
     ap.add_argument("--channel-profile", choices=["rural", "suburban", "urban", "dense-urban"], default="rural")
     ap.add_argument("--channel-seed", type=int, default=20903)
     ap.add_argument("--los-mode", choices=["auto", "los", "nlos"], default="auto")
+    ap.add_argument("--los-warmup-s", type=float, default=18.0, help="Janela inicial forçada em LOS para attach (s)")
     ap.add_argument("--nlos-tdl", choices=["ntn-tdl-a", "ntn-tdl-c"], default="ntn-tdl-a")
     ap.add_argument("--log-csv", type=Path, default=None, help="Arquivo CSV opcional para salvar telemetria")
     ap.add_argument("--print-first", action="store_true", help="Imprime parâmetros iniciais para scripts de validação")
@@ -830,7 +867,10 @@ def main() -> int:
     t_wall0 = time.monotonic()
     seq = 0
     topic = b"ntn.telemetry.v1"
-    tr_tracker = _Tr38811MarkovTracker(args.channel_profile, args.los_mode, args.nlos_tdl, args.channel_seed)
+    tr_tracker = _Tr38811MarkovTracker(
+        args.channel_profile, args.los_mode, args.nlos_tdl, args.channel_seed,
+        los_warmup_s=args.los_warmup_s,
+    )
 
     try:
         while running:
