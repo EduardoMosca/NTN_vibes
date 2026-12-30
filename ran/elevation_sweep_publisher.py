@@ -204,6 +204,22 @@ def build_telemetry_payload(
             },
         },
         "neighbor_satellites": [],
+        "sats": [
+            {
+                "id": "LEO-SAT-01",
+                "index": 1,
+                "pci": 1,
+                "elev_deg": round(float(elevation_deg), 3),
+                "range_km": round(d_m / 1000.0, 4),
+                "delay_us": round(delay_us, 3),
+                "doppler_dl_hz": 0.0,
+                "doppler_ul_hz": 0.0,
+                "fspl_dl_db": round(fspl, 3),
+                "pos_ecef": [round(float(ep_pos[0]), 3), round(float(ep_pos[1]), 3), round(float(ep_pos[2]), 3)],
+                "vel_ecef": [0.0, 0.0, 0.0],
+                "visible": bool(elevation_deg >= 10.0),
+            }
+        ],
     }
 
 

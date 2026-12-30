@@ -237,6 +237,16 @@ TEST(Tr38811ProfilesTest, Tr38821ConstantEirpDensityAndGainClamp) {
     EXPECT_DOUBLE_EQ(e_clamp.snr_eff_db, -2.0);
     const float expected_gain = static_cast<float>(std::pow(10.0, -(18.5 - (-2.0)) / 20.0));
     EXPECT_NEAR(e_clamp.gain_linear, expected_gain, 1e-5f);
+    EXPECT_FLOAT_EQ(e_clamp.noise_scale, 1.0f);
+
+    // Em shadowing negativo favorável (snr_eff_db > snr_zenith_db), gain_linear trava em 1.0
+    // (zero saturação da FFT no OAI UE) e noise_scale < 1.0 preserva a SNR física exata.
+    const auto e_fav = ntn::evaluate_ntn_link_budget(90.0, 0.0, cfg, ntn::LosState::Los, -5.0);
+    EXPECT_GT(e_fav.snr_eff_db, cfg.snr_zenith_db);
+    EXPECT_FLOAT_EQ(e_fav.gain_linear, 1.0f);
+    EXPECT_LT(e_fav.noise_scale, 1.0f);
+    const double eff_loss_fav = cfg.snr_zenith_db - e_fav.snr_eff_db;
+    EXPECT_NEAR(e_fav.noise_scale, static_cast<float>(std::pow(10.0, eff_loss_fav / 20.0)), 1e-5f);
 }
 
 } // namespace

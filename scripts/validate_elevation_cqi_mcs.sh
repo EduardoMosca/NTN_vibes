@@ -129,6 +129,11 @@ docker run --rm --name ntn-ch-build-elev \
 NUM_SATS=1 NUM_UES=1 NS3_DURATION_S=450 BASE_ISL_MS=5.0 AMP_ISL_MS=0.0 START_SATS=1 \
   "${SCRIPT_DIR}/setup_docker_net.sh" up
 
+# Provisionamento idempotente do assinante 001010123456789 (10.45.1.2) em ntn-open5gs
+if [[ -f "${PROJECT_ROOT}/configs/open5gs/subscriber_db.csv" ]]; then
+  "${SCRIPT_DIR}/setup_docker_net.sh" provision-ues "${PROJECT_ROOT}/configs/open5gs/subscriber_db.csv"
+fi
+
 docker rm -f ntn-channel >/dev/null 2>&1 || true
 docker run -d --name ntn-channel \
   --gpus all \
@@ -242,7 +247,7 @@ cell_cfg:
     si_sched_info:
       - si_period: 16
         sib_mapping: 2
-      - si_period: 32
+      - si_period: 64
         sib_mapping: 19
         si_window_position: 2
     sib2:
@@ -344,7 +349,7 @@ done
 docker exec -d ntn-channel bash -c "
   python3 -u /workspace/ran/sib19_updater.py \
     --telemetry ipc://${IPC_DIR}/orbital_telemetry.ipc \
-    --ws ws://10.99.0.11:8001 \
+    --ws-url ws://10.99.0.11:8001 \
     --satellite-idx 0 --period-s 1.0 > ${SIB_LOG} 2>&1
 "
 sleep 1

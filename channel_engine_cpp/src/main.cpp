@@ -236,18 +236,20 @@ void run_direction(void* zmq_ctx,
     Clock::time_point pace_origin{};
     std::uint64_t paced_samples = 0;
 
+    std::uint64_t block_idx = 0;
     while (g_running.load(std::memory_order_relaxed)) {
-        const auto t0 = Clock::now();
         if (!transport.recv_block(buf)) {
             break;
         }
+        const auto t_dsp0 = Clock::now();
         if (do_pace && !pace_started && !buf.empty()) {
-            pace_origin = Clock::now();
+            pace_origin = t_dsp0;
             pace_started = true;
         }
-        if (cfg.link_budget.enabled && !buf.empty()) {
+        if (cfg.link_budget.enabled && !buf.empty() && (block_idx < 20 || (block_idx % 10 == 0))) {
             rms_tracker.update(buf.data(), buf.size());
         }
+        ++block_idx;
 
         if (telemetry && (cpu_leo_dsp || ocl_leo_dsp)) {
             const ntn::TelemetrySample tel = telemetry->latest();
@@ -276,7 +278,7 @@ void run_direction(void* zmq_ctx,
                         last_eval = ntn::evaluate_ntn_link_budget(tel.elevation_deg, tel.slant_range_m, cfg.link_budget);
                     }
                     p.gain_linear = last_eval.gain_linear;
-                    p.noise_std = rms_tracker.zenith_noise_std(cfg.link_budget.snr_zenith_db, occ_factor);
+                    p.noise_std = rms_tracker.zenith_noise_std(cfg.link_budget.snr_zenith_db, occ_factor) * last_eval.noise_scale;
                     if (is_dl && snr_dl_out) {
                         snr_dl_out->store(last_eval.snr_eff_db, std::memory_order_relaxed);
                     }
@@ -297,7 +299,7 @@ void run_direction(void* zmq_ctx,
 
         if ((cfg.link_budget.enabled || tdl_on) && (cpu_leo_dsp || ocl_leo_dsp) && !buf.empty()) {
             const float eff_noise = cfg.link_budget.enabled
-                ? rms_tracker.zenith_noise_std(cfg.link_budget.snr_zenith_db, occ_factor)
+                ? (rms_tracker.zenith_noise_std(cfg.link_budget.snr_zenith_db, occ_factor) * last_eval.noise_scale)
                 : noise_std;
             std::array<int, 4> delays = ntn::NtnTdlDFader::kDefaultDelays;
             std::array<ntn::Cf32, 4> taps = {{{1.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}}};
@@ -333,6 +335,10 @@ void run_direction(void* zmq_ctx,
             stats.slip.store(cpu_leo_dsp->sample_slip(), std::memory_order_relaxed);
         }
 
+        const auto t_dsp1 = Clock::now();
+        const auto us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(t_dsp1 - t_dsp0).count());
+
         if (!transport.send_block(buf.data(), buf.size())) {
             break;
         }
@@ -353,9 +359,6 @@ void run_direction(void* zmq_ctx,
                 paced_samples = 0;
             }
         }
-        const auto t1 = Clock::now();
-        const auto us = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
 
         stats.samples.fetch_add(buf.size(), std::memory_order_relaxed);
         stats.blocks.fetch_add(1, std::memory_order_relaxed);
@@ -1278,8 +1281,8 @@ int main(int argc, char** argv) {
                                         taps = faders[ui][ri].step_profile(dt_s, active_tdl, evals[ui][si].k_factor_db,
                                                                            dops_hz[ui][si], cfg.srate_hz, ds_ns, delays);
                                     }
-                                    if (gpu_dsps[ui][ri]) gpu_dsps[ui][ri]->update_fast_params(sigma_per_sat, active_tdl_on, taps, delays);
-                                    else cpu_dsps[ui][ri]->update_fast_params(sigma_per_sat, active_tdl_on, taps, delays);
+                                    if (gpu_dsps[ui][ri]) gpu_dsps[ui][ri]->update_fast_params(sigma_per_sat * evals[ui][si].noise_scale, active_tdl_on, taps, delays);
+                                    else cpu_dsps[ui][ri]->update_fast_params(sigma_per_sat * evals[ui][si].noise_scale, active_tdl_on, taps, delays);
                                 }
                             }
                         }
@@ -1701,7 +1704,7 @@ int main(int argc, char** argv) {
                             if (!active_mask[ui]) continue;
                             if (cfg.link_budget.enabled || tdl_on) {
                                 // Soma AWGN térmico uma única vez no receptor do satélite (evita multiplicar variância por M).
-                                const float eff_sigma = noise_added ? 0.0f : sigma_ul;
+                                const float eff_sigma = noise_added ? 0.0f : (sigma_ul * last_evals[ui].noise_scale);
                                 noise_added = true;
                                 std::array<int, 4> delays = ntn::NtnTdlDFader::kDefaultDelays;
                                 std::array<ntn::Cf32, 4> taps = {{{1.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}}};

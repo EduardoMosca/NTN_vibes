@@ -89,6 +89,7 @@ struct LinkBudgetEval {
     TdlProfile tdl_active = TdlProfile::None;
     double snr_eff_db = 15.0;
     float gain_linear = 1.0f;
+    float noise_scale = 1.0f; // < 1.0 quando shadowing favorável (evita gain_linear > 1.0 / saturação FFT)
     double k_factor_db = 11.0;
 };
 

@@ -259,9 +259,16 @@ LinkBudgetEval evaluate_ntn_link_budget(double elevation_deg,
     const double net_bw_penalty_db = eval.noise_bw_offset_db - eval.eirp_bw_offset_db; // 0.0 dB
     eval.excess_loss_db = eval.delta_fspl_db + eval.loss_atm_clutter_db + eval.shadow_fading_db + net_bw_penalty_db;
     eval.snr_eff_db = std::max(cfg.min_snr_db, cfg.snr_zenith_db - eval.excess_loss_db);
-    // Mantém ganho linear consistente com o clamp de min_snr_db (sem quedas espúrias de -35 dB).
+    // Mantém ganho linear <= 1.0 (evita saturação da FFT de ponto fixo no OAI UE sob shadowing negativo)
+    // e escala o ruído térmico para preservar snr_eff_db exato em ambos os regimes.
     const double eff_loss_db = cfg.snr_zenith_db - eval.snr_eff_db;
-    eval.gain_linear = static_cast<float>(std::pow(10.0, -eff_loss_db / 20.0));
+    if (eff_loss_db < 0.0) {
+        eval.gain_linear = 1.0f;
+        eval.noise_scale = static_cast<float>(std::pow(10.0, eff_loss_db / 20.0));
+    } else {
+        eval.gain_linear = static_cast<float>(std::pow(10.0, -eff_loss_db / 20.0));
+        eval.noise_scale = 1.0f;
+    }
     return eval;
 }
 
