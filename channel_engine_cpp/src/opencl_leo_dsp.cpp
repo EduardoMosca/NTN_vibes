@@ -216,13 +216,18 @@ void OpenCLLeoDsp::set_target_params(const LeoChannelParams& target, std::size_t
     ramp_remaining_ = ramp_samples;
 }
 
-void OpenCLLeoDsp::update_fast_params(float noise_std, bool tdl_enabled, const std::array<Cf32, 4>& tdl_taps) {
+void OpenCLLeoDsp::update_fast_params(float noise_std,
+                                      bool tdl_enabled,
+                                      const std::array<Cf32, 4>& tdl_taps,
+                                      const std::array<int, 4>& tdl_delays) {
     current_.noise_std = noise_std;
     target_.noise_std = noise_std;
     current_.tdl_enabled = tdl_enabled;
     target_.tdl_enabled = tdl_enabled;
     current_.tdl_taps = tdl_taps;
     target_.tdl_taps = tdl_taps;
+    current_.tdl_delays = tdl_delays;
+    target_.tdl_delays = tdl_delays;
 }
 
 void OpenCLLeoDsp::enqueue_process(const Cf32* in, Cf32* out, std::size_t count) {

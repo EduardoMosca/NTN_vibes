@@ -66,7 +66,10 @@ public:
                   const LeoChannelParams& initial_params);
 
     void set_target_params(const LeoChannelParams& target, std::size_t ramp_samples = 76800);
-    void update_fast_params(float noise_std, bool tdl_enabled, const std::array<Cf32, 4>& tdl_taps);
+    void update_fast_params(float noise_std,
+                            bool tdl_enabled,
+                            const std::array<Cf32, 4>& tdl_taps,
+                            const std::array<int, 4>& tdl_delays = {{0, 2, 5, 9}});
     void set_rng_seed(std::uint32_t seed) { rng_state_ = (seed == 0u) ? 0x9E3779B9u : seed; }
 
     void process(const Cf32* in, Cf32* out, std::size_t count) override;

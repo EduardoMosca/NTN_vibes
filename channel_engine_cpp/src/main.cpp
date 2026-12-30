@@ -177,6 +177,8 @@ void run_direction(void* zmq_ctx,
     std::unique_ptr<ntn::OpenCLLeoDsp> ocl_leo_dsp;
     std::string active_backend = "CPU-Static";
 
+    const std::size_t samples_per_ms = std::max<std::size_t>(1, static_cast<std::size_t>(std::llround(cfg.srate_hz * 1e-3)));
+    const std::size_t max_ocl_block = std::max<std::size_t>(131072, samples_per_ms * 16);
     if (cfg.mode == "static") {
         static_dsp = std::make_unique<ntn::FixedDelayLine>(init_delay_samples);
     } else {
@@ -188,7 +190,7 @@ void run_direction(void* zmq_ctx,
         if (cfg.backend == "opencl" && ntn::OpenCLLeoDsp::is_available()) {
             try {
                 ocl_leo_dsp = std::make_unique<ntn::OpenCLLeoDsp>(
-                    cfg.srate_hz, max_delay_samples, 131072, init_params, cfg.kernel_path);
+                    cfg.srate_hz, max_delay_samples, max_ocl_block, init_params, cfg.kernel_path);
                 active_backend = "OpenCL(" + ocl_leo_dsp->device_name() + ")";
             } catch (const std::exception& e) {
                 log_line("[" + name + "] OpenCL init fallback -> CPU: " + e.what());
@@ -207,10 +209,12 @@ void run_direction(void* zmq_ctx,
     std::vector<ntn::Cf32> buf;
     std::uint64_t last_tel_seq = UINT64_MAX;
     ntn::ActiveSymbolRmsTracker rms_tracker;
-    ntn::NtnTdlDFader fader(is_dl ? 0x1111u : 0x2222u);
+    const std::uint32_t base_seed = cfg.link_budget.channel_seed ^ (is_dl ? 0x1111u : 0x2222u);
+    ntn::NtnTdlDFader fader(base_seed);
+    ntn::Tr38811ChannelState ch_state(base_seed ^ 0xA3C5u);
     ntn::LinkBudgetEval last_eval = ntn::evaluate_ntn_link_budget(90.0, cfg.link_budget.altitude_m, cfg.link_budget);
     double last_doppler_hz = 0.0;
-    const bool tdl_on = (cfg.link_budget.tdl_profile == ntn::TdlProfile::NtnTdlD);
+    const bool tdl_on = (cfg.link_budget.tdl_profile != ntn::TdlProfile::None);
     const double occ_factor = is_dl ? 0.50 : 0.35;
     const double ta_margin_samples = cfg.ta_margin_us * 1e-6 * cfg.srate_hz;
     const double max_d_double = static_cast<double>(max_delay_samples);
@@ -253,7 +257,14 @@ void run_direction(void* zmq_ctx,
                 p.doppler_hz = ext.doppler_hz;
                 last_doppler_hz = raw_dop_hz;
                 if (cfg.link_budget.enabled) {
-                    last_eval = ntn::evaluate_ntn_link_budget(tel.elevation_deg, tel.slant_range_m, cfg.link_budget);
+                    if (cfg.link_budget.apply_shadow_fading) {
+                        ch_state.step(0.1, tel.elevation_deg, cfg.link_budget.ntn_profile, cfg.link_budget.los_mode);
+                        last_eval = ntn::evaluate_ntn_link_budget(
+                            tel.elevation_deg, tel.slant_range_m, cfg.link_budget,
+                            ch_state.los_state(), ch_state.shadow_fading_db());
+                    } else {
+                        last_eval = ntn::evaluate_ntn_link_budget(tel.elevation_deg, tel.slant_range_m, cfg.link_budget);
+                    }
                     p.gain_linear = last_eval.gain_linear;
                     p.noise_std = rms_tracker.zenith_noise_std(cfg.link_budget.snr_zenith_db, occ_factor);
                     if (is_dl && snr_dl_out) {
@@ -278,13 +289,26 @@ void run_direction(void* zmq_ctx,
             const float eff_noise = cfg.link_budget.enabled
                 ? rms_tracker.zenith_noise_std(cfg.link_budget.snr_zenith_db, occ_factor)
                 : noise_std;
-            const std::array<ntn::Cf32, 4> taps = tdl_on
-                ? fader.step(static_cast<double>(buf.size()) / cfg.srate_hz, last_eval.k_factor_db, last_doppler_hz)
-                : std::array<ntn::Cf32, 4>{{{1.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}}};
+            std::array<int, 4> delays = ntn::NtnTdlDFader::kDefaultDelays;
+            std::array<ntn::Cf32, 4> taps = {{{1.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}}};
+            const ntn::TdlProfile active_tdl = cfg.link_budget.apply_shadow_fading
+                ? last_eval.tdl_active
+                : cfg.link_budget.tdl_profile;
+            const bool active_tdl_on = (active_tdl != ntn::TdlProfile::None);
+            if (active_tdl_on) {
+                const auto tr = ntn::evaluate_tr38811_sband(
+                    telemetry ? telemetry->latest().elevation_deg : 90.0, cfg.link_budget.ntn_profile);
+                const double ds_ns = cfg.link_budget.apply_shadow_fading
+                    ? ((last_eval.los_state == ntn::LosState::Los) ? tr.ds_los_ns : tr.ds_nlos_ns)
+                    : 0.0;
+                taps = fader.step_profile(static_cast<double>(buf.size()) / cfg.srate_hz,
+                                          active_tdl, last_eval.k_factor_db, last_doppler_hz,
+                                          cfg.srate_hz, ds_ns, delays);
+            }
             if (ocl_leo_dsp) {
-                ocl_leo_dsp->update_fast_params(eff_noise, tdl_on, taps);
+                ocl_leo_dsp->update_fast_params(eff_noise, active_tdl_on, taps, delays);
             } else {
-                cpu_leo_dsp->update_fast_params(eff_noise, tdl_on, taps);
+                cpu_leo_dsp->update_fast_params(eff_noise, active_tdl_on, taps, delays);
             }
         }
 
@@ -353,8 +377,12 @@ void print_usage(const char* prog) {
               << "  --ta-margin-us <us>     Optional one-way delay margin in us (default: 0.0)\n"
               << "  --noise-dbfs <dBFS>     Legacy AWGN level per I/Q component (default: off)\n"
               << "  --snr-zenith-db <dB>    Enable TR 38.811/38.821 NTN link budget with zenith SNR\n"
-              << "  --ntn-profile <p>       clean|rural|suburban (default: clean)\n"
-              << "  --tdl-profile <p>       none|ntn-tdl-d (default: none)\n"
+              << "  --ntn-profile <p>       clean|rural|suburban|urban|dense-urban (default: clean)\n"
+              << "  --channel-profile <p>   TR 38.811 profile: rural|suburban|urban|dense-urban (enables Markov LOS/NLOS + AR(1) SF)\n"
+              << "  --channel-seed <int>    Deterministic seed for TR 38.811 fading/Markov/SF (default: 20903)\n"
+              << "  --los-mode <m>          auto|los|nlos (default: auto)\n"
+              << "  --nlos-tdl <p>          ntn-tdl-a|ntn-tdl-c (default: ntn-tdl-a)\n"
+              << "  --tdl-profile <p>       none|auto|ntn-tdl-d|ntn-tdl-a|ntn-tdl-c (default: none)\n"
               << "  --altitude-km <km>      Reference LEO altitude in km (default: 600.0)\n"
               << "  --telemetry <endpoint>  ZMQ SUB telemetry endpoint\n"
               << "  --kernel <path>         Path to ntn_channel.cl\n"
@@ -395,6 +423,16 @@ Config parse_args(int argc, char** argv) {
         else if (arg == "--noise-dbfs") cfg.noise_dbfs = std::stof(next());
         else if (arg == "--snr-zenith-db") { cfg.link_budget.enabled = true; cfg.link_budget.snr_zenith_db = std::stod(next()); }
         else if (arg == "--ntn-profile") cfg.link_budget.ntn_profile = ntn::parse_ntn_profile(next());
+        else if (arg == "--channel-profile") {
+            cfg.link_budget.ntn_profile = ntn::parse_ntn_profile(next());
+            cfg.link_budget.apply_shadow_fading = true;
+            if (cfg.link_budget.tdl_profile == ntn::TdlProfile::None) {
+                cfg.link_budget.tdl_profile = ntn::TdlProfile::Auto;
+            }
+        }
+        else if (arg == "--channel-seed") cfg.link_budget.channel_seed = static_cast<std::uint32_t>(std::stoul(next()));
+        else if (arg == "--los-mode") cfg.link_budget.los_mode = ntn::parse_los_mode(next());
+        else if (arg == "--nlos-tdl") cfg.link_budget.nlos_tdl_profile = ntn::parse_tdl_profile(next());
         else if (arg == "--tdl-profile") cfg.link_budget.tdl_profile = ntn::parse_tdl_profile(next());
         else if (arg == "--altitude-km") cfg.link_budget.altitude_m = std::stod(next()) * 1000.0;
         else if (arg == "--telemetry") cfg.telemetry_ep = next();
@@ -694,7 +732,9 @@ int main(int argc, char** argv) {
         const int n_sats = cfg.num_sats;
         const int n_ues = cfg.num_ues;
         const int rf_count = static_cast<int>(rf_sat_0idx.size());
-        constexpr std::size_t kMaxQueue = 7680 * 80; // 80 ms cap pré-alocado
+        const std::size_t samples_per_ms = std::max<std::size_t>(1, static_cast<std::size_t>(std::llround(cfg.srate_hz * 1e-3)));
+        const std::size_t max_ocl_block = std::max<std::size_t>(131072, samples_per_ms * 16);
+        const std::size_t kMaxQueue = samples_per_ms * 80; // 80 ms cap pré-alocado (escala p/ 10/20 MHz)
         auto ul_mutex = std::make_shared<std::mutex>();
         auto ul_cv = std::make_shared<std::condition_variable>();
         using QueueMatrix = std::vector<std::vector<std::unique_ptr<Cf32RingQueue>>>;
@@ -708,6 +748,7 @@ int main(int argc, char** argv) {
 
         // Captura explícita por valor dos shared_ptr/parâmetros para garantir lifetime seguro.
         auto run_multi_dl = [zmq_ctx, &cfg, n_sats, n_ues, rf_count, rf_sat_0idx, sat_to_rf,
+                             samples_per_ms, max_ocl_block,
                              dl_eps_all, ue_dl_eps, ho_chain_0idx, ue_ho_trig_files,
                              tel_ptr = telemetry.get(), &dl_stats,
                              shared_weights, shared_vis, shared_snr, ul_cv]() {
@@ -720,7 +761,7 @@ int main(int argc, char** argv) {
                     ntn::LeoChannelParams p{static_cast<double>(init_d), 0.0, 1.0f, 0.0f};
                     if (cfg.backend == "opencl" && ntn::OpenCLLeoDsp::is_available()) {
                         try {
-                            auto gpu = std::make_unique<ntn::OpenCLLeoDsp>(cfg.srate_hz, max_d, 131072, p, cfg.kernel_path);
+                            auto gpu = std::make_unique<ntn::OpenCLLeoDsp>(cfg.srate_hz, max_d, max_ocl_block, p, cfg.kernel_path);
                             log_line("[" + tag + "] OpenCL(" + gpu->device_name() + ")");
                             return {nullptr, std::move(gpu)};
                         } catch (const std::exception& e) {
@@ -730,15 +771,17 @@ int main(int argc, char** argv) {
                     return {std::make_unique<ntn::DynamicLeoDsp>(cfg.srate_hz, max_d, p), nullptr};
                 };
 
-                // Matriz M_UE x rf_count de DSPs, faders e rastreadores cinemáticos independentes.
+                // Matriz M_UE x rf_count de DSPs, faders, estados TR 38.811 e rastreadores cinemáticos independentes.
                 std::vector<std::vector<std::unique_ptr<ntn::DynamicLeoDsp>>> cpu_dsps(static_cast<std::size_t>(n_ues));
                 std::vector<std::vector<std::unique_ptr<ntn::OpenCLLeoDsp>>> gpu_dsps(static_cast<std::size_t>(n_ues));
                 std::vector<std::vector<ntn::NtnTdlDFader>> faders(static_cast<std::size_t>(n_ues));
+                std::vector<std::vector<ntn::Tr38811ChannelState>> ch_states(static_cast<std::size_t>(n_ues));
                 std::vector<std::vector<ntn::LinkBudgetEval>> evals(
                     static_cast<std::size_t>(n_ues),
                     std::vector<ntn::LinkBudgetEval>(
                         static_cast<std::size_t>(n_sats),
                         ntn::evaluate_ntn_link_budget(90.0, cfg.link_budget.altitude_m, cfg.link_budget)));
+                std::vector<std::vector<double>> elevs_deg(static_cast<std::size_t>(n_ues), std::vector<double>(static_cast<std::size_t>(n_sats), 90.0));
                 std::vector<std::vector<double>> dops_hz(static_cast<std::size_t>(n_ues), std::vector<double>(static_cast<std::size_t>(n_sats), 0.0));
                 std::vector<std::vector<bool>> has_prev(static_cast<std::size_t>(n_ues), std::vector<bool>(static_cast<std::size_t>(n_sats), false));
                 std::vector<std::vector<double>> prev_d(static_cast<std::size_t>(n_ues), std::vector<double>(static_cast<std::size_t>(n_sats), 0.0));
@@ -750,23 +793,26 @@ int main(int argc, char** argv) {
                     cpu_dsps[ui].resize(static_cast<std::size_t>(rf_count));
                     gpu_dsps[ui].resize(static_cast<std::size_t>(rf_count));
                     faders[ui].reserve(static_cast<std::size_t>(rf_count));
+                    ch_states[ui].reserve(static_cast<std::size_t>(rf_count));
                     for (int r = 0; r < rf_count; ++r) {
                         const int s = rf_sat_0idx[static_cast<std::size_t>(r)];
                         const std::string tag = (n_ues > 1)
                             ? ("DL-UE" + std::to_string(u + 1) + "-SAT" + std::to_string(s + 1))
                             : ("DL-SAT" + std::to_string(s + 1));
                         auto [c, g] = init_dsp(tag);
-                        const std::uint32_t seed = 0x10102020u + static_cast<std::uint32_t>(s) * 0x20202020u
-                                                 + static_cast<std::uint32_t>(u) * 0x01010303u;
+                        const std::uint32_t seed = cfg.link_budget.channel_seed ^ (0x10102020u
+                                                 + static_cast<std::uint32_t>(s) * 0x20202020u
+                                                 + static_cast<std::uint32_t>(u) * 0x01010303u);
                         if (g) g->set_rng_seed(seed);
                         else c->set_rng_seed(seed);
                         cpu_dsps[ui][static_cast<std::size_t>(r)] = std::move(c);
                         gpu_dsps[ui][static_cast<std::size_t>(r)] = std::move(g);
-                        faders[ui].emplace_back(0x101u + static_cast<std::uint32_t>(s) * 0x101u + static_cast<std::uint32_t>(u) * 0x1111u);
+                        faders[ui].emplace_back(seed ^ 0x101u);
+                        ch_states[ui].emplace_back(seed ^ 0xA3C5u);
                     }
                 }
 
-                const bool tdl_on = (cfg.link_budget.tdl_profile == ntn::TdlProfile::NtnTdlD);
+                const bool tdl_on = (cfg.link_budget.tdl_profile != ntn::TdlProfile::None);
 
                 std::vector<void*> req_socks(static_cast<std::size_t>(rf_count), nullptr);
                 std::vector<void*> rep_ues(static_cast<std::size_t>(n_ues), nullptr);
@@ -806,8 +852,8 @@ int main(int argc, char** argv) {
                 log_line("[MULTI-DL] Ready (" + std::to_string(rf_count) + "/" + std::to_string(n_sats) +
                          " RF sats x " + std::to_string(n_ues) + " UEs): (" + ready_eps + ") -> (" + ue_eps_str + ") (sum_w<=1.0)");
 
-                constexpr std::size_t kDlCap = 7680 * 32; // 320 ms por satélite
-                constexpr std::size_t kMaxMixBlock = 7680 * 16; // <= OpenCL max_block_samples (131072)
+                const std::size_t kDlCap = samples_per_ms * 32; // 32 ms por satélite (escala p/ 10/20 MHz)
+                const std::size_t kMaxMixBlock = std::min<std::size_t>(samples_per_ms * 16, max_ocl_block);
                 std::vector<Cf32RingQueue> dl_qs;
                 dl_qs.reserve(static_cast<std::size_t>(rf_count));
                 std::vector<std::vector<ntn::Cf32>> raw_sat_bufs(static_cast<std::size_t>(rf_count));
@@ -995,9 +1041,19 @@ int main(int argc, char** argv) {
                                 (*shared_vis)[ui][si].store(visible, std::memory_order_relaxed);
                                 const float w_cur = (*shared_weights)[ui][si].load(std::memory_order_relaxed);
                                 dops_hz[ui][si] = dop_hz;
+                                elevs_deg[ui][si] = elev;
                                 float g = 1.0f;
                                 if (cfg.link_budget.enabled && visible) {
-                                    evals[ui][si] = ntn::evaluate_ntn_link_budget(elev, range, cfg.link_budget);
+                                    const int r_cs = sat_to_rf[si];
+                                    if (cfg.link_budget.apply_shadow_fading && r_cs >= 0) {
+                                        const auto ri_cs = static_cast<std::size_t>(r_cs);
+                                        ch_states[ui][ri_cs].step(0.1, elev, cfg.link_budget.ntn_profile, cfg.link_budget.los_mode);
+                                        evals[ui][si] = ntn::evaluate_ntn_link_budget(
+                                            elev, range, cfg.link_budget,
+                                            ch_states[ui][ri_cs].los_state(), ch_states[ui][ri_cs].shadow_fading_db());
+                                    } else {
+                                        evals[ui][si] = ntn::evaluate_ntn_link_budget(elev, range, cfg.link_budget);
+                                    }
                                     g = evals[ui][si].gain_linear;
                                     (*shared_snr)[ui][si].store(evals[ui][si].snr_eff_db, std::memory_order_relaxed);
                                 }
@@ -1148,11 +1204,22 @@ int main(int argc, char** argv) {
                                     if (!is_active_rf(u, r)) continue;
                                     const auto ri = static_cast<std::size_t>(r);
                                     const auto si = static_cast<std::size_t>(rf_sat_0idx[ri]);
-                                    const std::array<ntn::Cf32, 4> taps = tdl_on
-                                        ? faders[ui][ri].step(dt_s, evals[ui][si].k_factor_db, dops_hz[ui][si])
-                                        : std::array<ntn::Cf32, 4>{{{1.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}}};
-                                    if (gpu_dsps[ui][ri]) gpu_dsps[ui][ri]->update_fast_params(sigma_per_sat, tdl_on, taps);
-                                    else cpu_dsps[ui][ri]->update_fast_params(sigma_per_sat, tdl_on, taps);
+                                    std::array<int, 4> delays = ntn::NtnTdlDFader::kDefaultDelays;
+                                    std::array<ntn::Cf32, 4> taps = {{{1.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}}};
+                                    const ntn::TdlProfile active_tdl = cfg.link_budget.apply_shadow_fading
+                                        ? evals[ui][si].tdl_active
+                                        : cfg.link_budget.tdl_profile;
+                                    const bool active_tdl_on = (active_tdl != ntn::TdlProfile::None);
+                                    if (active_tdl_on) {
+                                        const auto tr = ntn::evaluate_tr38811_sband(elevs_deg[ui][si], cfg.link_budget.ntn_profile);
+                                        const double ds_ns = cfg.link_budget.apply_shadow_fading
+                                            ? ((evals[ui][si].los_state == ntn::LosState::Los) ? tr.ds_los_ns : tr.ds_nlos_ns)
+                                            : 0.0;
+                                        taps = faders[ui][ri].step_profile(dt_s, active_tdl, evals[ui][si].k_factor_db,
+                                                                           dops_hz[ui][si], cfg.srate_hz, ds_ns, delays);
+                                    }
+                                    if (gpu_dsps[ui][ri]) gpu_dsps[ui][ri]->update_fast_params(sigma_per_sat, active_tdl_on, taps, delays);
+                                    else cpu_dsps[ui][ri]->update_fast_params(sigma_per_sat, active_tdl_on, taps, delays);
                                 }
                             }
                         }
@@ -1327,7 +1394,8 @@ int main(int argc, char** argv) {
         };
 
         // UL deadlock-free e sem overflow pré-attach (superposição de M UEs por satélite RF):
-        auto run_multi_ul_sat = [zmq_ctx, &cfg, n_sats, n_ues, tel_ptr = telemetry.get(), &ul_stats,
+        auto run_multi_ul_sat = [zmq_ctx, &cfg, n_sats, n_ues, samples_per_ms, max_ocl_block,
+                                 tel_ptr = telemetry.get(), &ul_stats,
                                  shared_weights, shared_vis, ul_mutex, ul_cv, ul_queues](
                                     int sat_idx, int rf_idx, std::string rep_ep) {
             try {
@@ -1338,10 +1406,13 @@ int main(int argc, char** argv) {
                 std::vector<std::unique_ptr<ntn::DynamicLeoDsp>> cpu_dsps(static_cast<std::size_t>(n_ues));
                 std::vector<std::unique_ptr<ntn::OpenCLLeoDsp>> gpu_dsps(static_cast<std::size_t>(n_ues));
                 std::vector<ntn::NtnTdlDFader> faders_ul;
+                std::vector<ntn::Tr38811ChannelState> ch_states_ul;
                 faders_ul.reserve(static_cast<std::size_t>(n_ues));
+                ch_states_ul.reserve(static_cast<std::size_t>(n_ues));
                 std::vector<ntn::LinkBudgetEval> last_evals(
                     static_cast<std::size_t>(n_ues),
                     ntn::evaluate_ntn_link_budget(90.0, cfg.link_budget.altitude_m, cfg.link_budget));
+                std::vector<double> last_elevs_deg(static_cast<std::size_t>(n_ues), 90.0);
                 std::vector<double> last_dops_hz(static_cast<std::size_t>(n_ues), 0.0);
                 std::vector<bool> has_prev_tel(static_cast<std::size_t>(n_ues), false);
                 std::vector<double> prev_delay_s(static_cast<std::size_t>(n_ues), 0.0);
@@ -1352,14 +1423,14 @@ int main(int argc, char** argv) {
                 for (int u = 0; u < n_ues; ++u) {
                     const auto ui = static_cast<std::size_t>(u);
                     const ntn::LeoChannelParams init_p{static_cast<double>(init_d), 0.0, 1.0f, 0.0f};
-                    const std::uint32_t ul_seed = 0x50506060u + static_cast<std::uint32_t>(sat_idx - 1) * 0x20202020u
-                                                + static_cast<std::uint32_t>(u) * 0x01010505u;
-                    const std::uint32_t fader_seed = 0x303u + static_cast<std::uint32_t>(sat_idx - 1) * 0x101u
-                                                   + static_cast<std::uint32_t>(u) * 0x2222u;
+                    const std::uint32_t ul_seed = cfg.link_budget.channel_seed ^ (0x50506060u
+                                                + static_cast<std::uint32_t>(sat_idx - 1) * 0x20202020u
+                                                + static_cast<std::uint32_t>(u) * 0x01010505u);
+                    const std::uint32_t fader_seed = ul_seed ^ 0x303u;
                     if (cfg.backend == "opencl" && ntn::OpenCLLeoDsp::is_available()) {
                         try {
                             gpu_dsps[ui] = std::make_unique<ntn::OpenCLLeoDsp>(
-                                cfg.srate_hz, max_d, 131072, init_p, cfg.kernel_path);
+                                cfg.srate_hz, max_d, max_ocl_block, init_p, cfg.kernel_path);
                             gpu_dsps[ui]->set_rng_seed(ul_seed);
                             ul_backend_tag = "OpenCL(" + gpu_dsps[ui]->device_name() + ")";
                         } catch (const std::exception& e) {
@@ -1372,10 +1443,11 @@ int main(int argc, char** argv) {
                         any_cpu_ul = true;
                     }
                     faders_ul.emplace_back(fader_seed);
+                    ch_states_ul.emplace_back(ul_seed ^ 0x5C3Au);
                 }
                 ParallelTaskPool ul_cpu_pool(any_cpu_ul ? n_ues : 1);
                 ntn::ActiveSymbolRmsTracker rms_ul;
-                const bool tdl_on = (cfg.link_budget.tdl_profile == ntn::TdlProfile::NtnTdlD);
+                const bool tdl_on = (cfg.link_budget.tdl_profile != ntn::TdlProfile::None);
 
                 void* rep = zmq_socket(zmq_ctx, ZMQ_REP);
                 if (!rep) {
@@ -1390,7 +1462,7 @@ int main(int argc, char** argv) {
                 }
 
                 auto& my_qs = (*ul_queues)[static_cast<std::size_t>(rf_idx)];
-                constexpr std::size_t kDefaultBlock = 7680;
+                const std::size_t kDefaultBlock = samples_per_ms;
                 std::vector<std::vector<ntn::Cf32>> chunks(static_cast<std::size_t>(n_ues),
                                                            std::vector<ntn::Cf32>(kDefaultBlock, ntn::Cf32{0.0f, 0.0f}));
                 std::vector<std::vector<ntn::Cf32>> tmp_bufs(static_cast<std::size_t>(n_ues),
@@ -1474,9 +1546,17 @@ int main(int argc, char** argv) {
                                 }
                                 if (present) {
                                     last_dops_hz[ui] = dop_hz;
+                                    last_elevs_deg[ui] = elev;
                                     float g = 1.0f;
                                     if (cfg.link_budget.enabled) {
-                                        last_evals[ui] = ntn::evaluate_ntn_link_budget(elev, range, cfg.link_budget);
+                                        if (cfg.link_budget.apply_shadow_fading) {
+                                            ch_states_ul[ui].step(0.1, elev, cfg.link_budget.ntn_profile, cfg.link_budget.los_mode);
+                                            last_evals[ui] = ntn::evaluate_ntn_link_budget(
+                                                elev, range, cfg.link_budget,
+                                                ch_states_ul[ui].los_state(), ch_states_ul[ui].shadow_fading_db());
+                                        } else {
+                                            last_evals[ui] = ntn::evaluate_ntn_link_budget(elev, range, cfg.link_budget);
+                                        }
                                         g = last_evals[ui].gain_linear;
                                     }
                                     const double raw_d = delay_us * 1e-6 * cfg.srate_hz;
@@ -1528,11 +1608,22 @@ int main(int argc, char** argv) {
                                 // Soma AWGN térmico uma única vez no receptor do satélite (evita multiplicar variância por M).
                                 const float eff_sigma = noise_added ? 0.0f : sigma_ul;
                                 noise_added = true;
-                                const std::array<ntn::Cf32, 4> taps = tdl_on
-                                    ? faders_ul[ui].step(dt_s, last_evals[ui].k_factor_db, last_dops_hz[ui])
-                                    : std::array<ntn::Cf32, 4>{{{1.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}}};
-                                if (gpu_dsps[ui]) gpu_dsps[ui]->update_fast_params(eff_sigma, tdl_on, taps);
-                                else cpu_dsps[ui]->update_fast_params(eff_sigma, tdl_on, taps);
+                                std::array<int, 4> delays = ntn::NtnTdlDFader::kDefaultDelays;
+                                std::array<ntn::Cf32, 4> taps = {{{1.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}}};
+                                const ntn::TdlProfile active_tdl = cfg.link_budget.apply_shadow_fading
+                                    ? last_evals[ui].tdl_active
+                                    : cfg.link_budget.tdl_profile;
+                                const bool active_tdl_on = (active_tdl != ntn::TdlProfile::None);
+                                if (active_tdl_on) {
+                                    const auto tr = ntn::evaluate_tr38811_sband(last_elevs_deg[ui], cfg.link_budget.ntn_profile);
+                                    const double ds_ns = cfg.link_budget.apply_shadow_fading
+                                        ? ((last_evals[ui].los_state == ntn::LosState::Los) ? tr.ds_los_ns : tr.ds_nlos_ns)
+                                        : 0.0;
+                                    taps = faders_ul[ui].step_profile(dt_s, active_tdl, last_evals[ui].k_factor_db,
+                                                                      last_dops_hz[ui], cfg.srate_hz, ds_ns, delays);
+                                }
+                                if (gpu_dsps[ui]) gpu_dsps[ui]->update_fast_params(eff_sigma, active_tdl_on, taps, delays);
+                                else cpu_dsps[ui]->update_fast_params(eff_sigma, active_tdl_on, taps, delays);
                             }
                         }
 

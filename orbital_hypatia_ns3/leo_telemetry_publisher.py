@@ -16,6 +16,7 @@ import csv
 import datetime as dt
 import json
 import math
+import random
 import signal
 import sys
 import time
@@ -23,6 +24,99 @@ from pathlib import Path
 
 import numpy as np
 import zmq
+
+# Tabelas normativas 3GPP TR 38.811 (banda S, ~2 GHz, grade 10°..90°).
+_TR38811_ELEV = (10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0)
+_TR38811_PLOS = {
+    "dense-urban": (24.6, 38.6, 49.3, 61.3, 72.6, 80.5, 91.9, 96.8, 99.2),
+    "urban": (24.6, 38.6, 49.3, 61.3, 72.6, 80.5, 91.9, 96.8, 99.2),
+    "suburban": (78.2, 86.9, 91.9, 92.9, 93.5, 94.0, 94.9, 95.2, 99.8),
+    "rural": (78.2, 86.9, 91.9, 92.9, 93.5, 94.0, 94.9, 95.2, 99.8),
+}
+_TR38811_SF_LOS = {
+    "dense-urban": (3.5, 3.4, 2.9, 3.0, 3.1, 2.7, 2.5, 2.3, 1.2),
+    "urban": (4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0),
+    "suburban": (1.79, 1.14, 1.14, 0.92, 1.42, 1.56, 0.85, 0.72, 0.72),
+    "rural": (1.79, 1.14, 1.14, 0.92, 1.42, 1.56, 0.85, 0.72, 0.72),
+}
+_TR38811_SF_NLOS = {
+    "dense-urban": (15.5, 13.9, 12.4, 11.7, 10.6, 10.5, 10.1, 9.2, 9.2),
+    "urban": (6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0),
+    "suburban": (8.93, 9.08, 8.78, 10.25, 10.56, 10.74, 10.17, 11.52, 11.52),
+    "rural": (8.93, 9.08, 8.78, 10.25, 10.56, 10.74, 10.17, 11.52, 11.52),
+}
+_TR38811_CL_NLOS = {
+    "dense-urban": (34.3, 30.9, 29.0, 27.7, 26.8, 26.2, 25.8, 25.5, 25.5),
+    "urban": (34.3, 30.9, 29.0, 27.7, 26.8, 26.2, 25.8, 25.5, 25.5),
+    "suburban": (19.52, 18.17, 18.42, 18.28, 18.63, 20.48, 21.02, 21.02, 21.02),
+    "rural": (19.52, 18.17, 18.42, 18.28, 18.63, 20.48, 21.02, 21.02, 21.02),
+}
+
+
+def _interp_tr38811(elev_deg: float, table: tuple[float, ...]) -> float:
+    e = max(10.0, min(90.0, float(elev_deg)))
+    if e <= 10.0:
+        return table[0]
+    if e >= 90.0:
+        return table[-1]
+    idx_f = (e - 10.0) / 10.0
+    i0 = int(math.floor(idx_f))
+    i1 = min(i0 + 1, len(table) - 1)
+    a = idx_f - i0
+    return table[i0] + a * (table[i1] - table[i0])
+
+
+class _Tr38811MarkovTracker:
+    """Cadeia de Markov 2 estados (LOS <-> NLOS) + Shadow Fading AR(1) espelho do C++."""
+
+    def __init__(self, profile: str, los_mode: str, nlos_tdl: str, seed: int) -> None:
+        self.profile = profile if profile in _TR38811_PLOS else "rural"
+        self.los_mode = los_mode
+        self.nlos_tdl = nlos_tdl.upper()
+        self.rng = random.Random(seed)
+        self.initialized = False
+        self.los_state = "LOS"
+        self.sf_db = 0.0
+
+    def step(self, dt_s: float, elev_deg: float) -> dict[str, object]:
+        p_los = _interp_tr38811(elev_deg, _TR38811_PLOS[self.profile]) * 0.01
+        if self.los_mode == "los":
+            self.los_state = "LOS"
+        elif self.los_mode == "nlos":
+            self.los_state = "NLOS"
+        elif not self.initialized:
+            self.los_state = "LOS" if self.rng.random() < p_los else "NLOS"
+        else:
+            p_stay = math.exp(-max(dt_s, 0.0) / 4.0)
+            if self.los_state == "LOS":
+                if self.rng.random() < (1.0 - p_los) * (1.0 - p_stay):
+                    self.los_state = "NLOS"
+            else:
+                if self.rng.random() < p_los * (1.0 - p_stay):
+                    self.los_state = "LOS"
+
+        sigma_sf = _interp_tr38811(
+            elev_deg,
+            _TR38811_SF_LOS[self.profile] if self.los_state == "LOS" else _TR38811_SF_NLOS[self.profile],
+        )
+        z = self.rng.gauss(0.0, 1.0)
+        if not self.initialized:
+            self.sf_db = sigma_sf * z
+            self.initialized = True
+        else:
+            rho = math.exp(-max(dt_s, 0.0) / 2.0)
+            self.sf_db = rho * self.sf_db + math.sqrt(max(0.0, 1.0 - rho * rho)) * sigma_sf * z
+        self.sf_db = max(-15.0, min(15.0, self.sf_db))
+        cl_db = _interp_tr38811(elev_deg, _TR38811_CL_NLOS[self.profile]) if self.los_state == "NLOS" else 0.0
+        tdl_active = "NTN-TDL-D" if self.los_state == "LOS" else self.nlos_tdl
+        return {
+            "channel_profile": self.profile,
+            "los_state": self.los_state,
+            "p_los": round(p_los, 4),
+            "shadow_fading_db": round(self.sf_db, 3),
+            "clutter_loss_db": round(cl_db, 3),
+            "tdl_active": tdl_active,
+        }
 
 WGS84_A = 6378137.0
 WGS84_F = 1.0 / 298.257223563
@@ -297,6 +391,7 @@ def run_topology_mode(args: argparse.Namespace) -> int:
         header = [
             "seq", "epoch_ms", "t_pass_s", "elevation_deg", "slant_range_m",
             "one_way_delay_us", "doppler_dl_hz", "doppler_ul_hz", "fspl_dl_db", "isl_delay_ms",
+            "channel_profile", "los_state", "p_los", "shadow_fading_db", "clutter_loss_db", "tdl_active",
         ]
         for s_cfg in sats_cfg:
             i = int(s_cfg["index"])
@@ -340,6 +435,7 @@ def run_topology_mode(args: argparse.Namespace) -> int:
     t_wall0 = time.monotonic()
     seq = 0
     topic = b"ntn.telemetry.v1"
+    tr_tracker = _Tr38811MarkovTracker(args.channel_profile, args.los_mode, args.nlos_tdl, args.channel_seed)
 
     try:
         while running:
@@ -462,8 +558,10 @@ def run_topology_mode(args: argparse.Namespace) -> int:
                 except (OSError, ValueError, json.JSONDecodeError):
                     pass
 
+            tr_state = tr_tracker.step(dt_s, serving_legacy["link_metrics"]["elevation_deg"]) if serving_legacy is not None else tr_tracker.step(dt_s, 90.0)
             if serving_legacy is not None:
                 serving_legacy["link_metrics"]["isl_delay_ms"] = round(isl_delay_ms, 3)
+                serving_legacy["link_metrics"].update(tr_state)
 
             ues_out: list[dict] = []
             if ues_cfg:
@@ -543,6 +641,12 @@ def run_topology_mode(args: argparse.Namespace) -> int:
                     seq, epoch_ms, f"{t_elapsed:.2f}",
                     lm0["elevation_deg"], lm0["slant_range_m"], lm0["one_way_delay_us"],
                     lm0["doppler_shift_dl_hz"], lm0["doppler_shift_ul_hz"], lm0["fspl_dl_db"], lm0["isl_delay_ms"],
+                    lm0.get("channel_profile", args.channel_profile),
+                    lm0.get("los_state", "LOS"),
+                    lm0.get("p_los", 1.0),
+                    lm0.get("shadow_fading_db", 0.0),
+                    lm0.get("clutter_loss_db", 0.0),
+                    lm0.get("tdl_active", "NTN-TDL-D"),
                 ]
                 for st in sats_out:
                     row.extend([st["elev_deg"], round(st["range_km"] * 1000.0, 3), st["doppler_dl_hz"], int(st["visible"])])
@@ -639,6 +743,10 @@ def main() -> int:
     ap.add_argument("--ue-log-csv-dir", type=Path, default=None, help="Diretório para salvar m8_tel_ue{i}.csv por UE")
     ap.add_argument("--isl-delays-out", type=Path, default=None, help="JSON atualizado a 10 Hz com delays 3D reais dos ISLs")
     ap.add_argument("--min-elev-deg", type=float, default=None, help="Sobrescreve min_elev_deg da topology.json")
+    ap.add_argument("--channel-profile", choices=["rural", "suburban", "urban", "dense-urban"], default="rural")
+    ap.add_argument("--channel-seed", type=int, default=20903)
+    ap.add_argument("--los-mode", choices=["auto", "los", "nlos"], default="auto")
+    ap.add_argument("--nlos-tdl", choices=["ntn-tdl-a", "ntn-tdl-c"], default="ntn-tdl-a")
     ap.add_argument("--log-csv", type=Path, default=None, help="Arquivo CSV opcional para salvar telemetria")
     ap.add_argument("--print-first", action="store_true", help="Imprime parâmetros iniciais para scripts de validação")
     args = ap.parse_args()
@@ -722,6 +830,7 @@ def main() -> int:
     t_wall0 = time.monotonic()
     seq = 0
     topic = b"ntn.telemetry.v1"
+    tr_tracker = _Tr38811MarkovTracker(args.channel_profile, args.los_mode, args.nlos_tdl, args.channel_seed)
 
     try:
         while running:

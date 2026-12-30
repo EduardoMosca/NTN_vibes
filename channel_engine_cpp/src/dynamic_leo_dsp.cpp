@@ -44,13 +44,18 @@ void DynamicLeoDsp::set_target_params(const LeoChannelParams& target, std::size_
     ramp_remaining_ = ramp_samples;
 }
 
-void DynamicLeoDsp::update_fast_params(float noise_std, bool tdl_enabled, const std::array<Cf32, 4>& tdl_taps) {
+void DynamicLeoDsp::update_fast_params(float noise_std,
+                                       bool tdl_enabled,
+                                       const std::array<Cf32, 4>& tdl_taps,
+                                       const std::array<int, 4>& tdl_delays) {
     current_.noise_std = noise_std;
     target_.noise_std = noise_std;
     current_.tdl_enabled = tdl_enabled;
     target_.tdl_enabled = tdl_enabled;
     current_.tdl_taps = tdl_taps;
     target_.tdl_taps = tdl_taps;
+    current_.tdl_delays = tdl_delays;
+    target_.tdl_delays = tdl_delays;
 }
 
 float DynamicLeoDsp::next_gaussian() {

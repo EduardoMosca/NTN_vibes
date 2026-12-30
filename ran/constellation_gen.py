@@ -366,6 +366,69 @@ def tr38821_metadata(altitude_km: float, validity_dur_s: int = 40) -> dict[str, 
     }
 
 
+# Grade RF normativa banda n256 (15 kHz SCS, dl_arfcn=437000 = 2185 MHz DL / 1995 MHz UL)
+# Auditada contra ocudu/lib/ran/band_helper.cpp (get_ssb_coreset0_freq_location) e OAI nr-ue.c.
+WIDEBAND_N256_TABLE: dict[int, dict[str, Any]] = {
+    5: {
+        "bandwidth_mhz": 5,
+        "n_rb": 25,
+        "srate_mhz": 7.68,
+        "srate_hz": 7_680_000.0,
+        "dl_arfcn": 437000,
+        "dl_freq_hz": 2_185_000_000,
+        "ul_offset_hz": -190_000_000,
+        "point_a_hz": 2_182_750_000,
+        "gscn": 5464,
+        "ssb_arfcn": 437090,
+        "ssb_freq_hz": 2_185_450_000,
+        "offset_to_point_a": 5,
+        "k_ssb": 0,
+        "oai_ssb": 60,
+        "coreset0_index": None,
+    },
+    10: {
+        "bandwidth_mhz": 10,
+        "n_rb": 52,
+        "srate_mhz": 15.36,
+        "srate_hz": 15_360_000.0,
+        "dl_arfcn": 437000,
+        "dl_freq_hz": 2_185_000_000,
+        "ul_offset_hz": -190_000_000,
+        "point_a_hz": 2_180_320_000,
+        "gscn": 5458,
+        "ssb_arfcn": 436610,
+        "ssb_freq_hz": 2_183_050_000,
+        "offset_to_point_a": 5,
+        "k_ssb": 2,
+        "oai_ssb": 62,
+        "coreset0_index": 2,
+    },
+    20: {
+        "bandwidth_mhz": 20,
+        "n_rb": 106,
+        "srate_mhz": 30.72,
+        "srate_hz": 30_720_000.0,
+        "dl_arfcn": 437000,
+        "dl_freq_hz": 2_185_000_000,
+        "ul_offset_hz": -190_000_000,
+        "point_a_hz": 2_175_460_000,
+        "gscn": 5446,
+        "ssb_arfcn": 435650,
+        "ssb_freq_hz": 2_178_250_000,
+        "offset_to_point_a": 5,
+        "k_ssb": 6,
+        "oai_ssb": 66,
+        "coreset0_index": 2,
+    },
+}
+
+
+def get_wideband_n256_params(bandwidth_mhz: int) -> dict[str, Any]:
+    if bandwidth_mhz not in WIDEBAND_N256_TABLE:
+        raise ValueError(f"--bandwidth-mhz inválido ({bandwidth_mhz}); escolha 5, 10 ou 20")
+    return dict(WIDEBAND_N256_TABLE[bandwidth_mhz])
+
+
 def render_ocudu_yaml(
     sat: dict[str, Any],
     all_sats_by_idx: dict[int, dict[str, Any]],
@@ -375,8 +438,15 @@ def render_ocudu_yaml(
     log_prefix: str = "gnb_m7_sat",
     si_window_length: int = 5,
     sib2_period: int = 16,
+    bandwidth_mhz: int = 5,
 ) -> str:
-    """Renderiza gnb_sat{i}.yml preservando todos os parâmetros validados de M5/M6."""
+    """Renderiza gnb_sat{i}.yml preservando todos os parâmetros validados de M5/M6 (+ wideband M10)."""
+    wb = get_wideband_n256_params(bandwidth_mhz)
+    srate_sci = f"{wb['srate_hz']/1e6:.2f}e6"
+    srate_mhz = f"{wb['srate_mhz']:.2f}"
+    dl_arfcn = wb["dl_arfcn"]
+    ssb_arfcn = wb["ssb_arfcn"]
+    cset0_line = f"      coreset0_index: {wb['coreset0_index']}\n" if wb["coreset0_index"] is not None else ""
     idx = sat["index"]
     pci = sat["pci"]
     gnb_id = sat["gnb_id"]
@@ -415,7 +485,7 @@ def render_ocudu_yaml(
         plmn: "00101"
         tac: 7
         band: 256
-        ssb_arfcn: 437090
+        ssb_arfcn: {ssb_arfcn}
         ssb_scs: 15
         ssb_period: 10
         ssb_offset: 0
@@ -487,10 +557,10 @@ cu_up:
 
 ru_sdr:
   device_driver: zmq
-  device_args: tx_port=ipc://{ipc_dir}/sat{idx}_dl_in.ipc,rx_port=ipc://{ipc_dir}/sat{idx}_ul_out.ipc,base_srate=7.68e6
+  device_args: tx_port=ipc://{ipc_dir}/sat{idx}_dl_in.ipc,rx_port=ipc://{ipc_dir}/sat{idx}_ul_out.ipc,base_srate={srate_sci}
   clock: default
   sync: default
-  srate: 7.68
+  srate: {srate_mhz}
   tx_gain: -12
   rx_gain: 0
 
@@ -513,9 +583,9 @@ ntn:
 
 cell_cfg:
   pci: {pci}
-  dl_arfcn: 437000
+  dl_arfcn: {dl_arfcn}
   band: 256
-  channel_bandwidth_MHz: 5
+  channel_bandwidth_MHz: {bandwidth_mhz}
   common_scs: 15
   plmn: "00101"
   tac: 7
@@ -543,7 +613,7 @@ cell_cfg:
     zero_correlation_zone: 0
   pdcch:
     common:
-      ss1_n_candidates: [0, 0, 3, 0, 0]
+{cset0_line}      ss1_n_candidates: [0, 0, 3, 0, 0]
     dedicated:
       ss2_n_candidates: [0, 0, 3, 0, 0]
   pdsch:
@@ -945,6 +1015,7 @@ def main() -> int:
     ap.add_argument("--validity-dur", type=int, default=40, help="ntn_ul_sync_validity_dur em segundos (enum TS 38.331)")
     ap.add_argument("--si-window-length", type=int, default=5, help="si_window_length em slots (padrão 5; M9 usa 160 para garantir margem SIB19 >= 16 frames)")
     ap.add_argument("--sib2-period", type=int, default=16, help="si_period do SIB2 em radio frames (padrão 16; usar 32 com si_window_length=160)")
+    ap.add_argument("--bandwidth-mhz", type=int, choices=[5, 10, 20], default=5, help="Largura de banda NR banda n256 (5, 10 ou 20 MHz; padrão 5)")
     ap.add_argument("--ue-lat", type=float, default=DEFAULT_UE_LAT)
     ap.add_argument("--ue-lon", type=float, default=DEFAULT_UE_LON)
     ap.add_argument("--ue-alt", type=float, default=DEFAULT_UE_ALT)
@@ -1051,6 +1122,7 @@ def main() -> int:
     for old_yml in out_dir.glob("gnb_sat*.yml"):
         old_yml.unlink()
 
+    wb_params = get_wideband_n256_params(args.bandwidth_mhz)
     for s in sats:
         yml_path = out_dir / f"gnb_sat{s['index']}.yml"
         yml_path.write_text(
@@ -1063,6 +1135,7 @@ def main() -> int:
                 log_prefix=args.log_prefix,
                 si_window_length=args.si_window_length,
                 sib2_period=args.sib2_period,
+                bandwidth_mhz=args.bandwidth_mhz,
             ),
             encoding="utf-8",
         )
@@ -1099,6 +1172,7 @@ def main() -> int:
             "altitude_m": args.ue_alt,
         },
         "tr38821_profile": tr38821_metadata(args.altitude_km, validity_dur_s=args.validity_dur),
+        "wideband": wb_params,
         "feeder_link": {
             "sat_index": gw_sat["index"],
             "sat_id": gw_sat["sat_id"],
@@ -1165,6 +1239,7 @@ def main() -> int:
         "gnb_logs": ",".join(f"{s['pci']}={args.ipc_dir}/{args.log_prefix}{s['index']}.log" for s in sats),
         "trigger_files": ",".join(trig_files),
         "hop_delays": ",".join(str(h["approx_delay_s"]) for h in ho_hops),
+        "wideband": wb_params,
         "hops": ho_hops,
     }
     if args.num_ues > 1:

@@ -83,4 +83,8 @@ if(BUILD_TESTING)
     add_executable(test_multi_ue_3d tests/test_multi_ue_3d.cpp)
     target_link_libraries(test_multi_ue_3d PRIVATE channel_engine_core GTest::gtest_main)
     add_test(NAME MultiUe3dTest COMMAND test_multi_ue_3d)
+
+    add_executable(test_tr38811_profiles tests/test_tr38811_profiles.cpp)
+    target_link_libraries(test_tr38811_profiles PRIVATE channel_engine_core GTest::gtest_main)
+    add_test(NAME Tr38811ProfilesTest COMMAND test_tr38811_profiles)
 endif()
