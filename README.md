@@ -137,6 +137,7 @@ Testbed real **5G Standalone Non-Terrestrial Network (3GPP Release 17–19)** co
 | `fig12` | [Impacto perfis TR 38.811 em `5 MHz` (M10)](docs/figures/fig12_m10_tr38811_profiles.png) ([PDF](docs/figures/fig12_m10_tr38811_profiles.pdf)) | Versionada | `plot_results_m10.py` |
 | `fig13` | [Escalonamento Wideband `5/10/20 MHz` (M10)](docs/figures/fig13_m10_wideband_scaling.png) ([PDF](docs/figures/fig13_m10_wideband_scaling.pdf)) | Versionada | `plot_results_m10.py` |
 | `fig14` | [Adaptação CQI & MCS reais `10°–90°`](docs/figures/fig14_elevation_cqi_mcs.png) ([PDF](docs/figures/fig14_elevation_cqi_mcs.pdf)) | Versionada | `plot_elevation_cqi_mcs.py` |
+| `fig15` | [Validação teórica SINR vs. MCS / SE (`TR 36.942`)](docs/figures/fig15_sinr_vs_mcs_theoretical.png) ([PDF](docs/figures/fig15_sinr_vs_mcs_theoretical.pdf)) | Versionada | `plot_sinr_vs_mcs_theoretical.py` |
 
 ---
 

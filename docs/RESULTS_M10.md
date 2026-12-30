@@ -105,6 +105,9 @@ Experimento controlado com **1 satélite LEO** (`h = 600 km`, `R_E = 6371 km`, b
 ![Varredura de Elevação 10°–90° — CQI e MCS Reais](figures/fig14_elevation_cqi_mcs.png)
 *Figura 14 ([PDF](figures/fig14_elevation_cqi_mcs.pdf)): curva completa de link-adaptation em função da elevação (`10°–90°`, `rural`, `5 MHz`, `ocudu_mac_real`, `sample_slip = 0`). Painel (a): `DL/UL SINR`, `Slant Range (km)` e `RSRP (dBm)` com barras `±1σ`. Painel (b): `CQI` (OAI UE) e `DL/UL MCS` reais agendados pelo MAC do OCUDU gNB (`±1σ`).*
 
+![Validação Teórica — SINR vs. MCS e Eficiência Espectral](figures/fig15_sinr_vs_mcs_theoretical.png)
+*Figura 15 ([PDF](figures/fig15_sinr_vs_mcs_theoretical.pdf)): validação teórica dos 17 pontos reais (`mcs_table = qam256`, **3GPP TS 38.214 Table 5.1.3.1-2**, confirmada em `scripts/validate_elevation_cqi_mcs.sh`, `configs/ocudu/gnb_ntn_leo_m6_sat1.yml` e `ocudu/lib/ran/pdsch/pdsch_mcs.cpp`). Painel (a): `SINR` vs. índice `MCS` sobreposto à curva **3GPP TR 36.942** ($\alpha = 0.6$, SISO) e envelope de fading/OLLA (`−3 dB`). Painel (b): eficiência espectral exata ($SE = Q_m \cdot R$) vs. limite ideal de Shannon ($\log_2(1 + \text{SINR})$) e TR 36.942 ($\alpha = 0.6$).*
+
 ---
 
 ## 4. Fechamento Executivo — Roadmap M1–M10
@@ -136,9 +139,11 @@ python3 scripts/plot_results_m10.py
 # No galactus, para validar presença obrigatória dos JSONs/CSVs brutos em logs/:
 # python3 scripts/plot_results_m10.py --strict
 python3 scripts/plot_elevation_cqi_mcs.py --input logs/elev_sweep_rural_5mhz.csv --channel-profile rural --out-dir docs/figures
+python3 scripts/plot_sinr_vs_mcs_theoretical.py --input logs/elev_sweep_rural_5mhz.csv --out-dir docs/figures
 ```
 
 Saída em `docs/figures/` (PNG 300 DPI + PDF vetorial):
 - [fig12_m10_tr38811_profiles.png](figures/fig12_m10_tr38811_profiles.png) | [PDF](figures/fig12_m10_tr38811_profiles.pdf)
 - [fig13_m10_wideband_scaling.png](figures/fig13_m10_wideband_scaling.png) | [PDF](figures/fig13_m10_wideband_scaling.pdf)
 - [fig14_elevation_cqi_mcs.png](figures/fig14_elevation_cqi_mcs.png) | [PDF](figures/fig14_elevation_cqi_mcs.pdf)
+- [fig15_sinr_vs_mcs_theoretical.png](figures/fig15_sinr_vs_mcs_theoretical.png) | [PDF](figures/fig15_sinr_vs_mcs_theoretical.pdf)
