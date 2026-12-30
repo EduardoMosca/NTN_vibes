@@ -263,7 +263,6 @@ def load_wideband_rural(log_dir: Path, strict: bool) -> tuple[list[dict[str, Any
 
 def plot_fig12_tr38811(rows: list[dict[str, Any]], out_dir: Path) -> None:
     x = np.arange(len(rows))
-    labels = [f"{r['profile'].replace('-', '-\n').title()}\n({r['hops']} HO)" for r in rows]
     labels = [
         "Rural\n(2/2 HO)" if r["profile"] == "rural"
         else "Suburban\n(2/2 HO)" if r["profile"] == "suburban"
