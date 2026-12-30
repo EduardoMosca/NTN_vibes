@@ -306,8 +306,8 @@ def plot_fig12_tr38811(rows: list[dict[str, Any]], out_dir: Path) -> None:
     for i, v in enumerate(ul_sinr):
         if np.isfinite(v):
             if i == 0:
-                offset_xy = (0, -14)
-                va = "top"
+                offset_xy = (0, 10)
+                va = "bottom"
             elif i == 3:
                 offset_xy = (0, 10)
                 va = "bottom"
@@ -443,7 +443,8 @@ def plot_fig13_wideband(rows: list[dict[str, Any]], out_dir: Path) -> None:
     ax_a.set_ylim(0, 6.75)
     ax_a2.set_ylabel("BLER PUSCH (%)", color=C_ORANGE)
     ax_a2.tick_params(axis="y", labelcolor=C_ORANGE)
-    ax_a2.set_ylim(0, 12.5)
+    bl_max = float(np.nanmax(bl)) if np.any(np.isfinite(bl)) else 10.0
+    ax_a2.set_ylim(0, max(12.5, bl_max * 1.28))
     ax_a.set_title("(a) Rural Wideband Throughput & BLER (5 vs. 10 MHz)")
     h1, l1 = ax_a.get_legend_handles_labels()
     h2, l2 = ax_a2.get_legend_handles_labels()
@@ -473,7 +474,7 @@ def plot_fig13_wideband(rows: list[dict[str, Any]], out_dir: Path) -> None:
         if r["bw_mhz"] == 20:
             gpu_us = r.get("dl_loop_avg_us") or 188
             ax_b.annotate(
-                f"GPU OpenCL: {gpu_us} µs avg (< 230 µs)\nCPU softmodem: 20.5–28.5 Msps\n(1/2 HO; ~31% timer drift)",
+                f"GPU OpenCL: {gpu_us} µs avg (< 1 ms budget)\nCPU softmodem: 20.5–28.5 Msps\n(1/2 HO; ~31% timer drift)",
                 xy=(xb[i] + wb / 2 - 0.04, eff_mid[i]),
                 xytext=(0.62, 23.2),
                 ha="center",

@@ -158,7 +158,17 @@ def plot_elevation_sweep(
     h1, l1 = ax_a.get_legend_handles_labels()
     h2, l2 = ax_a_rng.get_legend_handles_labels()
     h3, l3 = ax_a_rsrp.get_legend_handles_labels()
-    ax_a.legend(h1 + h2 + h3, l1 + l2 + l3, loc="lower center", fontsize=7.3, frameon=True, facecolor="white", framealpha=0.90)
+    ax_a.legend(
+        h1 + h2 + h3,
+        l1 + l2 + l3,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.17),
+        ncol=2,
+        fontsize=7.6,
+        frameon=True,
+        facecolor="white",
+        framealpha=0.95,
+    )
 
     # Painel (b): CQI (OAI UE) e DL/UL MCS reais (OCUDU gNB MAC) com barras ±1σ
     _plot_with_err(ax_b, elev, dl_mcs, dl_mcs_s, "DL MCS (OCUDU MAC)", C_BLUE, "o")

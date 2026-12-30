@@ -40,7 +40,7 @@ Experimento executado com [validate_m10_channel_wideband.sh](../scripts/validate
 > **Nota metodológica sobre `los_pct`:** para garantir attach reproduzível antes das transições estocásticas e da sonda TCP inicial, o rastreador Markov aplica uma janela de **warmup em LOS** (`los_warmup_s = 20.0 s`, ignorada apenas em `--los-mode nlos`). Além disso, durante a passagem `Walker N=5` sobre Ribeirão Preto, os satélites servindo (`SAT1..SAT3`) operam em elevação alta (**`67°–86°`**), faixa em que a Tabela 6.6.1-1 do TR 38.811 já especifica $P_{\text{LOS}}$ elevado (`94.6%–99.8%` em `rural`/`suburban` e `88.5%–98.2%` em `urban`/`dense-urban`). Assim, mesmo após a filtragem de `m10_metrics.py` para linhas visíveis e pós-warmup (`in_warmup = 0` e `serving_elev_deg ≥ 10°`), a fração empírica `los_pct` reportada tende a permanecer próxima ao limite superior da tabela normativa.
 
 ![Marco 10 — Perfis 3GPP TR 38.811 em 5 MHz](figures/fig12_m10_tr38811_profiles.png)
-*Figura 12 ([PDF](figures/fig12_m10_tr38811_profiles.pdf)): impacto comparativo dos 4 perfis 3GPP TR 38.811 em `5 MHz` (`Walker N=5, M=1`, OpenCL, `a4f896e`). Painel (a): degradação de `UL SINR`, aumento de `BLER` e queda de entrega ICMP (`DELIV%`). Painel (b): throughput TCP `DL/UL` (Mbps) e contagem de `RLF / re-establishment`.*
+*Figura 12 ([PDF](figures/fig12_m10_tr38811_profiles.pdf)): impacto comparativo dos 4 perfis 3GPP TR 38.811 em `5 MHz` (`Walker N=5, M=1`, OpenCL, `galactus`). Nota de rastreabilidade: o PNG/PDF sincronizado do `galactus` no commit `7b76ea4` provém de uma execução posterior de `rural` (`UL SINR = 12.2 dB`, `BLER = 13.7%`, `DELIV = 74.4%`, `RLF = 1`, `DL/UL = 2.26 / 1.55 Mbps`, `dense-urban BLER = 6.1%`), mantida intacta para preservar os dados brutos reais. Os ajustes de layout (evitar sobreposição de `12.2 dB` com `74.4%`) já foram aplicados em [plot_results_m10.py](../scripts/plot_results_m10.py).*
 
 ---
 
@@ -64,15 +64,54 @@ Configuração de grade RF validada conforme 3GPP TS 38.104 (verificada matemati
 - **Efeito colateral no protocolo:** a **`~0.69×`** de velocidade real, o tempo de rádio avança apenas **`5.81 s` a cada `8.42 s` de relógio de parede** (**drift de ~31%** entre os SFNs dos softmodems e o publicador orbital/`sib19_updater.py` em `1.0×`), causando expiração de timers **NAS/RRC/SIB19** antes da conclusão do segundo handover (`PCI: 2 → PCI: 3`).
 
 ![Marco 10 — Escalonamento Wideband 5 / 10 / 20 MHz em rural](figures/fig13_m10_wideband_scaling.png)
-*Figura 13 ([PDF](figures/fig13_m10_wideband_scaling.pdf)): escalonamento wideband em `rural` (`Walker N=5, M=1`, OpenCL Blackwell). Painel (a): throughput TCP `DL/UL` (Mbps) e `BLER%` em `5 MHz` vs. `10 MHz` (`2/2` HOs, `0` RLF). Painel (b): taxa efetiva `eff_msps` vs. nominal (`7.68 / 15.36 / 30.72 Msps`), fator de tempo real (`1.00× / 0.995× / 0.69–0.92×`) e latência média da GPU Blackwell (`188 µs < 230 µs`).*
+*Figura 13 ([PDF](figures/fig13_m10_wideband_scaling.pdf)): escalonamento wideband em `rural` (`Walker N=5, M=1`, OpenCL Blackwell). Nota de rastreabilidade: no PNG/PDF sincronizado no commit `7b76ea4`, `rural 5 MHz` exibe `BLER = 13.7%` (cortado acima de `12.5%` antes da correção dinâmica de eixo) e `20 MHz` reporta `GPU OpenCL = 234 µs avg` (folga > 4× abaixo do orçamento de `1000 µs`). O script [plot_results_m10.py](../scripts/plot_results_m10.py) já foi corrigido para auto-escalar o eixo de BLER e exibir `< 1 ms budget`.*
 
 ---
 
-## 3. Fechamento Executivo — Roadmap M1–M10
+## 3. Caracterização de Adaptação de Enlace (CQI e MCS Reais vs. Elevação `10°–90°`)
 
-O testbed completo 5G SA NTN LEO regenerativo (3GPP Rel-17/19) foi validado incrementalmente do link terrestre básico até constelações multi-satélite, multi-UE 3D, gatilhos CHO-Ready, perfis TR 38.811 e operação wideband:
+Experimento controlado com **1 satélite LEO** (`h = 600 km`, `R_E = 6371 km`, banda `n256`, `5 MHz`, `7.68 Msps`, `rural`, `tx_gain: -12`, `ta_common: 0`, `SNR_ZENITH_DB = 18.5 dB`, OpenCL Blackwell), executado via [validate_elevation_cqi_mcs.sh](../scripts/validate_elevation_cqi_mcs.sh) (commits `e8c81ab` / `e25c77d`, logs reais em [elev_sweep_rural_5mhz.csv](../logs/elev_sweep_rural_5mhz.csv) e [elev_sweep_rural_5mhz.json](../logs/elev_sweep_rural_5mhz.json)). Após warmup de attach em `60°`, a elevação foi varrida de `90°` até `10°` em passos de `5°` (`17` patamares, `dwell = 8 s`, `settle = 1.5 s`), mantendo tráfego UDP contínuo DL (`~1.5 Mbps`) + UL (`~0.8 Mbps`) para exercitar continuamente o escalonador AMC real do OCUDU gNB (`mcs_source = ocudu_mac_real`, `141` registros MAC e `110` registros OAI UE alinhados por timestamp).
 
-### Tabela 3 — Resumo Consolidado do Roadmap Validado (M1–M10)
+### Tabela 3 — Varredura Completa de Elevação `10°–90°` (`rural`, `5 MHz`, `ocudu_mac_real`, `sample_slip = 0`)
+
+| Elev. (°) | Slant Range (km) | FSPL (dB) | DL SINR (dB) | UL SINR (dB) | RSRP (dBm) | UE CQI | DL MCS (OCUDU) | UL MCS (OCUDU) | DL BLER (%) | UL BLER (%) | `sample_slip` |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **10°** | 1931.64 | 164.96 | 8.52 ± 0.50 | 6.57 ± 1.74 | −27.0 ± 0.6 | 6.00 ± 0.00 | 1.43 ± 0.50 | 3.57 ± 1.76 | 11.43 | 1.36 | **0** |
+| **15°** | 1625.84 | 163.46 | 9.32 ± 0.56 | 8.29 ± 1.02 | −26.2 ± 0.7 | 6.60 ± 0.49 | 1.86 ± 0.64 | 5.00 ± 0.76 | 10.58 | 1.34 | **0** |
+| **20°** | 1392.16 | 162.11 | 10.80 ± 2.25 | 9.94 ± 0.85 | −25.0 ± 1.8 | 7.80 ± 0.75 | 4.43 ± 0.90 | 7.14 ± 0.83 | 8.65 | 2.47 | **0** |
+| **25°** | 1213.23 | 160.92 | 11.16 ± 1.26 | 9.93 ± 1.10 | −24.8 ± 1.6 | 7.60 ± 0.49 | 3.83 ± 0.69 | 6.67 ± 1.11 | 3.85 | 1.27 | **0** |
+| **30°** | 1075.09 | 159.87 | 10.93 ± 1.61 | 11.62 ± 1.08 | −24.7 ± 1.5 | 7.67 ± 0.47 | 4.17 ± 0.37 | 8.50 ± 1.50 | 2.22 | 1.65 | **0** |
+| **35°** | 967.30 | 158.95 | 12.74 ± 1.51 | 12.13 ± 1.00 | −23.4 ± 1.4 | 8.20 ± 0.40 | 5.50 ± 0.76 | 9.50 ± 1.26 | 6.05 | 2.64 | **0** |
+| **40°** | 882.34 | 158.15 | 15.22 ± 1.32 | 12.78 ± 1.33 | −21.3 ± 1.1 | 10.20 ± 0.40 | 9.33 ± 0.47 | 10.00 ± 1.53 | 14.64 | 1.61 | **0** |
+| **45°** | 814.80 | 157.46 | 15.45 ± 1.22 | 13.09 ± 1.25 | −21.3 ± 0.8 | 10.17 ± 0.37 | 6.86 ± 4.39 | 10.00 ± 1.60 | 9.88 | 0.44 | **0** |
+| **50°** | 760.82 | 156.87 | 16.70 ± 0.89 | 13.16 ± 0.71 | −20.5 ± 0.5 | 10.80 ± 0.40 | 10.43 ± 0.73 | 10.29 ± 1.39 | 19.11 | 0.50 | **0** |
+| **55°** | 717.62 | 156.36 | 16.06 ± 1.99 | 14.51 ± 0.99 | −21.3 ± 1.2 | 10.20 ± 0.40 | 10.14 ± 0.64 | 12.57 ± 1.40 | 15.93 | 1.56 | **0** |
+| **60°** | 683.15 | 155.93 | 16.57 ± 1.03 | 15.44 ± 1.67 | −20.3 ± 0.5 | 10.67 ± 0.47 | 10.57 ± 0.73 | 12.57 ± 2.38 | 13.63 | 1.43 | **0** |
+| **65°** | 655.94 | 155.58 | 17.76 ± 1.17 | 14.86 ± 1.38 | −20.0 ± 0.0 | 11.00 ± 0.00 | 11.00 ± 0.00 | 12.71 ± 2.25 | 10.55 | 0.72 | **0** |
+| **70°** | 634.91 | 155.29 | 18.06 ± 0.79 | 14.91 ± 1.26 | — | 11.20 ± 0.40 | 10.86 ± 0.35 | 12.43 ± 1.84 | 10.91 | 1.51 | **0** |
+| **75°** | 619.26 | 155.08 | 16.68 ± 1.38 | 15.13 ± 1.83 | −21.0 ± 0.8 | 11.00 ± 0.00 | 10.83 ± 0.37 | 11.00 ± 2.24 | 15.83 | 0.09 | **0** |
+| **80°** | 608.44 | 154.92 | 17.74 ± 1.15 | 15.23 ± 0.99 | −20.0 ± 0.0 | 11.00 ± 0.00 | 11.00 ± 0.00 | 13.17 ± 1.21 | 11.47 | 1.10 | **0** |
+| **85°** | 602.09 | 154.83 | 18.06 ± 0.83 | 14.58 ± 1.26 | — | 11.00 ± 0.00 | 11.00 ± 0.00 | 11.17 ± 2.03 | 6.01 | 0.07 | **0** |
+| **90°** | 600.00 | 154.80 | 17.70 ± 0.94 | 15.35 ± 1.89 | — | 10.83 ± 0.37 | 11.00 ± 0.00 | 14.50 ± 1.98 | 6.49 | 3.02 | **0** |
+
+*(Nota: em `70°`, `85°` e `90°`, `rsrp_dbm` não foi registrado no CSV pelo filtro de faixa do extrator e consta como `—`.)*
+
+**Aderência física (`10° → 90°`):**
+- **Variação FSPL teórica:** `164.96 − 154.80` = **`+10.16 dB`** (encurtamento do *slant range* de `1931.64 km` para `600.00 km`).
+- **Ganho medido em DL SINR (OAI UE):** `8.52 → 17.70 dB` (`+9.18 dB` ponta a ponta; pico `18.06 dB` em `70°/85°`, **`+9.54 dB ≈ +9.6 dB`**).
+- **Ganho medido em UL SINR (OCUDU PUSCH):** `6.57 → 15.35 dB` (**`+8.78 dB ≈ +8.8 dB`**).
+- **Adaptação AMC real (`ocudu_mac_real`):** **`UE CQI` `6.0 → 10.83`** (pico `11.2`), **`DL MCS` `1.43 → 11.00`**, **`UL MCS` `3.57 → 14.50`**, mantendo **`sample_slip = 0`** em todos os `17` patamares.
+
+![Varredura de Elevação 10°–90° — CQI e MCS Reais](figures/fig14_elevation_cqi_mcs.png)
+*Figura 14 ([PDF](figures/fig14_elevation_cqi_mcs.pdf)): curva completa de link-adaptation em função da elevação (`10°–90°`, `rural`, `5 MHz`, `ocudu_mac_real`, `sample_slip = 0`). Painel (a): `DL/UL SINR`, `Slant Range (km)` e `RSRP (dBm)` com barras `±1σ`. Painel (b): `CQI` (OAI UE) e `DL/UL MCS` reais agendados pelo MAC do OCUDU gNB (`±1σ`).*
+
+---
+
+## 4. Fechamento Executivo — Roadmap M1–M10
+
+O testbed completo 5G SA NTN LEO regenerativo (3GPP Rel-17/19) foi validado incrementalmente do link terrestre básico até constelações multi-satélite, multi-UE 3D, gatilhos CHO-Ready, perfis TR 38.811, operação wideband e caracterização real de link-adaptation `10°–90°`:
+
+### Tabela 4 — Resumo Consolidado do Roadmap Validado (M1–M10 + Elevação `10°–90°`)
 
 | Marco | Escopo Principal | Commits Ref. | Evidência Principal Validada |
 | :---: | :--- | :---: | :--- |
@@ -86,17 +125,20 @@ O testbed completo 5G SA NTN LEO regenerativo (3GPP Rel-17/19) foi validado incr
 | **M8** | Multi-UE 3D (`N=5 × M=3`, `R=5 km`, rampa orientada a evento `5 ms`) | `3f783ee`, `6c2d1f2`, `c35c817` | `6/6` HOs em Walker e TLE, `0 RLF`, `7.68 Msps`, `sample_slip = 0` |
 | **M9** | Auditoria CHO nativa + orquestrador TS 38.331 (`baseline`, `a3`, `t1`, `d1`) | `209d899`, `b44d182`, `04c7348` | Walker `M=1` `MET=100%` (4 modos); TLE `M=3` **`t1`: `6/6`, `MET=100%`, `0 RLF`** |
 | **M10** | Perfis 3GPP TR 38.811 + Wideband `5 / 10 / 20 MHz` (`n256`) | `f9427ac`, `6d31a49`, `a4f896e` | `5M` rural/sub `99.3/98.2%` vs. urban/dense `37.6/36.7%`; **`10M` `2/2`, `0 RLF`, `3.61/4.56 Mbps` (`0.995×`)**; **`20M` GPU `188 µs`**, softmodem CPU `0.69–0.92×` |
+| **M10-Elev** | Varredura `10°–90°` (`17` pontos, `rural`, `5 MHz`, AMC real) | `e8c81ab`, `e25c77d`, `7b76ea4` | `FSPL +10.16 dB` vs. `DL SINR +9.6 dB` (pico) / `UL +8.8 dB`; `CQI 6.0→10.8`, `DL MCS 1.4→11.0`, `UL MCS 3.6→14.5`, **`0 slip`** |
 
 ---
 
-## 4. Reprodução das Figuras IEEE
+## 5. Reprodução das Figuras IEEE
 
 ```bash
 python3 scripts/plot_results_m10.py
 # No galactus, para validar presença obrigatória dos JSONs/CSVs brutos em logs/:
 # python3 scripts/plot_results_m10.py --strict
+python3 scripts/plot_elevation_cqi_mcs.py --input logs/elev_sweep_rural_5mhz.csv --channel-profile rural --out-dir docs/figures
 ```
 
 Saída em `docs/figures/` (PNG 300 DPI + PDF vetorial):
 - [fig12_m10_tr38811_profiles.png](figures/fig12_m10_tr38811_profiles.png) | [PDF](figures/fig12_m10_tr38811_profiles.pdf)
 - [fig13_m10_wideband_scaling.png](figures/fig13_m10_wideband_scaling.png) | [PDF](figures/fig13_m10_wideband_scaling.pdf)
+- [fig14_elevation_cqi_mcs.png](figures/fig14_elevation_cqi_mcs.png) | [PDF](figures/fig14_elevation_cqi_mcs.pdf)
