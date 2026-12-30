@@ -128,12 +128,12 @@ Testbed real **5G Standalone Non-Terrestrial Network (3GPP Release 17–19)** co
 | `fig3` | [Cruzamento dual-satélite M4](docs/figures/fig3_dualsat_crossover_m4.png) ([PDF](docs/figures/fig3_dualsat_crossover_m4.pdf)) | Versionada | `plot_results.py` |
 | `fig4` | [Benchmark CPU vs. OpenCL 3.0](docs/figures/fig4_cpu_vs_opencl.png) ([PDF](docs/figures/fig4_cpu_vs_opencl.pdf)) | Versionada | `plot_results.py` |
 | `fig5` | [Handover XnAP M5-v3 `NTN-TDL-D`](docs/figures/fig5_handover_m5.png) ([PDF](docs/figures/fig5_handover_m5.pdf)) | Versionada | `plot_results.py` |
-| `fig6` | Cadeia 3-satélite M6 (`PCI 1→2→3`) | Gerada no `galactus` | `plot_results.py --only-fig6` |
-| `fig7` | Constelação `N=5` Walker vs. TLE (M7) | Gerada no `galactus` | `plot_results_m7_m9.py --only fig7` |
-| `fig8` | Multi-UE 3D `N=5 × M=3` (M8) | Gerada no `galactus` | `plot_results_m7_m9.py --only fig8` |
-| `fig9` | Comparação gatilhos `baseline/a3/t1/d1` (M9) | Gerada no `galactus` | `plot_results_m7_m9.py --only fig9` |
-| `fig10` | Linha do tempo dos triggers 3GPP (M9) | Gerada no `galactus` | `plot_results_m7_m9.py --only fig10` |
-| `fig11` | Benchmark `EPYC 9354` vs. `RTX PRO 6000 Blackwell` | Gerada no `galactus` | `plot_results_m7_m9.py --only fig11` |
+| `fig6` | [Cadeia 3-satélite M6 (`PCI 1→2→3`)](docs/figures/fig6_constellation_m6.png) ([PDF](docs/figures/fig6_constellation_m6.pdf)) | Versionada | `plot_results.py --only-fig6` |
+| `fig7` | [Constelação `N=5` Walker vs. TLE (M7)](docs/figures/fig7_m7_constellation_walker_vs_tle.png) ([PDF](docs/figures/fig7_m7_constellation_walker_vs_tle.pdf)) | Versionada | `plot_results_m7_m9.py --only fig7` |
+| `fig8` | [Multi-UE 3D `N=5 × M=3` (M8)](docs/figures/fig8_m8_multi_ue_3d_geometry.png) ([PDF](docs/figures/fig8_m8_multi_ue_3d_geometry.pdf)) | Versionada | `plot_results_m7_m9.py --only fig8` |
+| `fig9` | [Comparação gatilhos `baseline/a3/t1/d1` (M9)](docs/figures/fig9_m9_trigger_comparison.png) ([PDF](docs/figures/fig9_m9_trigger_comparison.pdf)) | Versionada | `plot_results_m7_m9.py --only fig9` |
+| `fig10` | [Linha do tempo dos triggers 3GPP (M9)](docs/figures/fig10_m9_ho_timeline_triggers.png) ([PDF](docs/figures/fig10_m9_ho_timeline_triggers.pdf)) | Versionada | `plot_results_m7_m9.py --only fig10` |
+| `fig11` | [Benchmark `EPYC 9354` vs. `RTX PRO 6000 Blackwell`](docs/figures/fig11_blackwell_opencl_scaling.png) ([PDF](docs/figures/fig11_blackwell_opencl_scaling.pdf)) | Versionada | `plot_results_m7_m9.py --only fig11` |
 | `fig12` | [Impacto perfis TR 38.811 em `5 MHz` (M10)](docs/figures/fig12_m10_tr38811_profiles.png) ([PDF](docs/figures/fig12_m10_tr38811_profiles.pdf)) | Versionada | `plot_results_m10.py` |
 | `fig13` | [Escalonamento Wideband `5/10/20 MHz` (M10)](docs/figures/fig13_m10_wideband_scaling.png) ([PDF](docs/figures/fig13_m10_wideband_scaling.pdf)) | Versionada | `plot_results_m10.py` |
 | `fig14` | [Adaptação CQI & MCS reais `10°–90°`](docs/figures/fig14_elevation_cqi_mcs.png) ([PDF](docs/figures/fig14_elevation_cqi_mcs.pdf)) | Versionada | `plot_elevation_cqi_mcs.py` |
