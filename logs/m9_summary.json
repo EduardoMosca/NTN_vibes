@@ -1,0 +1,72 @@
+{
+  "modes": [
+    {
+      "ho_mode": "baseline",
+      "hops_confirmed": "6/6",
+      "trigger_met_pct": 100.0,
+      "avg_trigger_elev_deg": 49.05,
+      "xnap_prep_ms": 31.51,
+      "ngap_path_switch_ms": 46.07,
+      "cp_ho_latency_ms": 298.22,
+      "hit_ms": 590.31,
+      "ping_delivery_pct": 99.33,
+      "pings_rx": 1639,
+      "pings_tx": 1650,
+      "rlf_reestablishments": 0,
+      "sample_slip": 0,
+      "eff_msps": 7.56,
+      "meas_reports_total": 172
+    },
+    {
+      "ho_mode": "a3",
+      "hops_confirmed": "5/6",
+      "trigger_met_pct": 100.0,
+      "avg_trigger_elev_deg": 49.36,
+      "xnap_prep_ms": 30.71,
+      "ngap_path_switch_ms": 46.15,
+      "cp_ho_latency_ms": 259.17,
+      "hit_ms": 535.75,
+      "ping_delivery_pct": 86.79,
+      "pings_rx": 1432,
+      "pings_tx": 1650,
+      "rlf_reestablishments": 1,
+      "sample_slip": 0,
+      "eff_msps": 7.66,
+      "meas_reports_total": 151
+    },
+    {
+      "ho_mode": "t1",
+      "hops_confirmed": "6/6",
+      "trigger_met_pct": 100.0,
+      "avg_trigger_elev_deg": 51.11,
+      "xnap_prep_ms": 31.2,
+      "ngap_path_switch_ms": 46.11,
+      "cp_ho_latency_ms": 258.8,
+      "hit_ms": 677.95,
+      "ping_delivery_pct": 99.21,
+      "pings_rx": 1637,
+      "pings_tx": 1650,
+      "rlf_reestablishments": 0,
+      "sample_slip": 0,
+      "eff_msps": 7.71,
+      "meas_reports_total": 173
+    },
+    {
+      "ho_mode": "d1",
+      "hops_confirmed": "4/6",
+      "trigger_met_pct": 83.33,
+      "avg_trigger_elev_deg": 48.75,
+      "xnap_prep_ms": 29.78,
+      "ngap_path_switch_ms": 45.82,
+      "cp_ho_latency_ms": 222.73,
+      "hit_ms": 526.24,
+      "ping_delivery_pct": 78.06,
+      "pings_rx": 1288,
+      "pings_tx": 1650,
+      "rlf_reestablishments": 1,
+      "sample_slip": 0,
+      "eff_msps": 7.77,
+      "meas_reports_total": 136
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "channel_profile": "dense-urban",
+  "bandwidth_mhz": 5,
+  "hops_confirmed": "1/2",
+  "avg_rsrp_dbm": null,
+  "avg_sinr_db": 16.21,
+  "avg_ul_sinr_db": 0.49,
+  "avg_cqi": 9.92,
+  "avg_mcs": 9.92,
+  "mcs_source": "oai_cqi_fallback",
+  "bler_pct": 6.09,
+  "los_pct": 96.79,
+  "los_pct_all_visible": 97.6,
+  "avg_clutter_loss_db": 0.87,
+  "avg_shadow_fading_db": 0.85,
+  "tdl_modes": [
+    "NTN-TDL-A",
+    "NTN-TDL-D"
+  ],
+  "hit_ms": 398.8,
+  "ping_delivery_pct": 36.67,
+  "pings_rx": 165,
+  "pings_tx": 450,
+  "rlf_reestablishments": 2,
+  "sample_slip": 0,
+  "eff_msps": 7.65,
+  "iperf_dl_mbps": 1.86,
+  "iperf_ul_mbps": 0.66
+}

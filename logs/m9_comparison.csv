@@ -1,0 +1,5 @@
+ho_mode,hops_confirmed,trigger_met_pct,avg_trigger_elev_deg,xnap_prep_ms,ngap_path_switch_ms,cp_ho_latency_ms,hit_ms,ping_delivery_pct,pings_rx,pings_tx,rlf_reestablishments,sample_slip,eff_msps,meas_reports_total
+baseline,6/6,100.0,49.05,31.51,46.07,298.22,590.31,99.33,1639,1650,0,0,7.56,172
+a3,5/6,100.0,49.36,30.71,46.15,259.17,535.75,86.79,1432,1650,1,0,7.66,151
+t1,6/6,100.0,51.11,31.2,46.11,258.8,677.95,99.21,1637,1650,0,0,7.71,173
+d1,4/6,83.33,48.75,29.78,45.82,222.73,526.24,78.06,1288,1650,1,0,7.77,136

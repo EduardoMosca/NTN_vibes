@@ -1,0 +1,29 @@
+{
+  "channel_profile": "rural",
+  "bandwidth_mhz": 20,
+  "hops_confirmed": "1/2",
+  "avg_rsrp_dbm": -30.5,
+  "avg_sinr_db": 22.12,
+  "avg_ul_sinr_db": -4.69,
+  "avg_cqi": 12.58,
+  "avg_mcs": 12.58,
+  "mcs_source": "oai_cqi_fallback",
+  "bler_pct": 76.82,
+  "los_pct": 94.74,
+  "los_pct_all_visible": 95.46,
+  "avg_clutter_loss_db": 1.01,
+  "avg_shadow_fading_db": 0.38,
+  "tdl_modes": [
+    "NTN-TDL-A",
+    "NTN-TDL-D"
+  ],
+  "hit_ms": 839.75,
+  "ping_delivery_pct": 19.78,
+  "pings_rx": 89,
+  "pings_tx": 450,
+  "rlf_reestablishments": 1,
+  "sample_slip": 0,
+  "eff_msps": 22.17,
+  "iperf_dl_mbps": null,
+  "iperf_ul_mbps": null
+}

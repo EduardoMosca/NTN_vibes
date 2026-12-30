@@ -1,0 +1,7 @@
+channel_profile,bandwidth_mhz,hops_confirmed,avg_rsrp_dbm,avg_sinr_db,avg_cqi,avg_mcs,mcs_source,bler_pct,los_pct,avg_clutter_loss_db,hit_ms,ping_delivery_pct,rlf_reestablishments,sample_slip,eff_msps,iperf_dl_mbps,iperf_ul_mbps
+dense-urban,5,1/2,,16.21,9.92,9.92,oai_cqi_fallback,6.09,96.79,0.87,398.8,36.67,2,0,7.65,1.86,0.66
+rural,10,2/2,-35.17,15.52,10.52,10.52,oai_cqi_fallback,5.55,94.84,1.03,771.27,99.33,0,0,15.29,3.61,4.56
+rural,20,1/2,-30.5,22.12,12.58,12.58,oai_cqi_fallback,76.82,94.74,1.01,839.75,19.78,1,0,22.17,,
+rural,5,2/2,-34.0,14.3,9.57,9.57,oai_cqi_fallback,13.68,95.01,0.99,845.12,74.44,1,0,7.82,2.26,1.55
+suburban,5,2/2,-33.75,14.37,9.49,9.49,oai_cqi_fallback,10.05,97.7,0.45,893.33,98.22,0,0,7.52,2.31,1.45
+urban,5,2/2,-35.5,13.56,8.75,8.75,oai_cqi_fallback,34.06,90.8,2.5,1200.54,37.56,1,0,7.78,1.96,1.42
