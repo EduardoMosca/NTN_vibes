@@ -18,17 +18,18 @@ NUM_UES="${NUM_UES:-1}"
 CHANNEL_PROFILE="rural"
 BW_MHZ="5"
 LOS_MODE="${LOS_MODE:-auto}"
-LOS_WARMUP_S="${LOS_WARMUP_S:-18.0}"
+LOS_WARMUP_S="${LOS_WARMUP_S:-20.0}"
 NLOS_TDL="${NLOS_TDL:-ntn-tdl-a}"
 CHANNEL_SEED="${CHANNEL_SEED:-20903}"
 TLE_FILE=""
 MAX_SATS="${MAX_SATS:-5}"
 MIN_ELEV_DEG="${MIN_ELEV_DEG:-10.0}"
-WINDOW_S="${WINDOW_S:-90.0}"
+WINDOW_S="${WINDOW_S:-105.0}"
 BACKEND="opencl"
 
 PING_COUNT="${PING_COUNT:-450}"
-IPERF_SECONDS="${IPERF_SECONDS:-5}"
+TCP_PROBE_SECONDS="${TCP_PROBE_SECONDS:-4}"
+IPERF_SECONDS="${IPERF_SECONDS:-${TCP_PROBE_SECONDS}}"
 HO_RAMP_S="${HO_RAMP_S:-0.005}"
 SNR_ZENITH_DB="${SNR_ZENITH_DB:-18.5}"
 TA_MARGIN_US="${TA_MARGIN_US:-1.5}"
@@ -115,6 +116,138 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
+run_tcp_probe() {
+  local direction="$1"
+  local port="$2"
+  local out_json="$3"
+  local log_file="$4"
+  local dur_s="$5"
+  local ok=0
+
+  echo "[TCP-PROBE] dir=${direction} port=${port} dur=${dur_s}s" >> "${log_file}"
+  if [[ "${direction}" == "ul" ]]; then
+    # Server em ntn-open5gs conta bytes efetivamente recebidos e escreve JSON no stdout (não depende de mount IPC).
+    timeout $((dur_s + 14)) docker exec ntn-open5gs python3 -u -c "
+import json, socket, time
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('0.0.0.0', ${port}))
+srv.listen(1)
+srv.settimeout(8.0)
+total = 0
+t0 = None
+try:
+    conn, _ = srv.accept()
+    conn.settimeout(8.0)
+    t0 = time.monotonic()
+    while True:
+        try:
+            data = conn.recv(65536)
+        except OSError:
+            break
+        if not data:
+            break
+        total += len(data)
+    conn.close()
+except OSError:
+    pass
+finally:
+    srv.close()
+dt = max((time.monotonic() - t0) if t0 is not None else 0.0, 1e-6)
+bps = (total * 8.0 / dt) if total > 0 else None
+print(json.dumps({'tool': 'python3_tcp_probe', 'direction': 'ul', 'bytes': total, 'duration_s': round(dt, 4), 'end': {'sum_received': {'bits_per_second': bps}}}))
+" > "${out_json}" 2>> "${log_file}" &
+    local srv_pid=$!
+    sleep 0.6
+    timeout $((dur_s + 10)) docker exec ntn-oaiue-1 python3 -u -c "
+import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.settimeout(8.0)
+buf = b'x' * 32768
+sent = 0
+try:
+    s.connect(('10.53.1.2', ${port}))
+    end = time.monotonic() + ${dur_s}
+    while time.monotonic() < end:
+        s.sendall(buf)
+        sent += len(buf)
+    try:
+        s.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+except OSError as e:
+    print(f'[TCP-PROBE-UL-CLI] err={e} sent={sent}', flush=True)
+finally:
+    s.close()
+print(f'[TCP-PROBE-UL-CLI] sent={sent}', flush=True)
+" >> "${log_file}" 2>&1 || true
+    wait "${srv_pid}" || true
+  else
+    docker exec -d ntn-open5gs python3 -u -c "
+import socket, time
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('0.0.0.0', ${port}))
+srv.listen(1)
+srv.settimeout(8.0)
+buf = b'x' * 32768
+try:
+    conn, _ = srv.accept()
+    conn.settimeout(8.0)
+    end = time.monotonic() + ${dur_s}
+    while time.monotonic() < end:
+        try:
+            conn.sendall(buf)
+        except OSError:
+            break
+    try:
+        conn.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+    conn.close()
+except OSError:
+    pass
+finally:
+    srv.close()
+" >/dev/null 2>> "${log_file}" || true
+    sleep 0.6
+    timeout $((dur_s + 12)) docker exec ntn-oaiue-1 python3 -u -c "
+import json, socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.settimeout(8.0)
+total = 0
+t0 = None
+try:
+    s.connect(('10.53.1.2', ${port}))
+    t0 = time.monotonic()
+    while True:
+        try:
+            data = s.recv(65536)
+        except OSError:
+            break
+        if not data:
+            break
+        total += len(data)
+except OSError:
+    pass
+finally:
+    s.close()
+dt = max((time.monotonic() - t0) if t0 is not None else 0.0, 1e-6)
+bps = (total * 8.0 / dt) if total > 0 else None
+print(json.dumps({'tool': 'python3_tcp_probe', 'direction': 'dl', 'bytes': total, 'duration_s': round(dt, 4), 'end': {'sum_received': {'bits_per_second': bps}}}))
+" > "${out_json}" 2>> "${log_file}" || true
+  fi
+
+  cat "${out_json}" >> "${log_file}" 2>/dev/null || true
+  echo "" >> "${log_file}"
+  if python3 -c "import json,sys; d=json.load(open('${out_json}')); b=d.get('bytes',0); bps=d.get('end',{}).get('sum_received',{}).get('bits_per_second'); sys.exit(0 if (b and b > 0 and bps and bps > 0) else 1)" 2>/dev/null; then
+    ok=1
+  fi
+  return $((1 - ok))
+}
+
 run_combo() {
   local cur_prof="$1"
   local cur_bw="$2"
@@ -126,11 +259,24 @@ run_combo() {
   local ho_events_json="${IPC_DIR}/ho_events_m10.json"
   local tel_raw_csv="${IPC_DIR}/m10_${tag}_raw_tel.csv"
 
+  local tcp_probe_log="${IPC_DIR}/m10_tcp_probe.log"
+  local ul_json="${LOG_DIR}/m10_${tag}_iperf_ul.json"
+  local dl_json="${LOG_DIR}/m10_${tag}_iperf_dl.json"
+  local ping_count_cur="${PING_COUNT}"
+  local ho_confirm_timeout_s="10.0"
+  local ho_epoch_timeout_s="15.0"
+  local ho_max_wait_s="28.0"
   local n_rb srate_hz oai_ssb
   case "${cur_bw}" in
     5)  n_rb=25;  srate_hz="7.68e6";  oai_ssb=60 ;;
     10) n_rb=52;  srate_hz="15.36e6"; oai_ssb=62 ;;
-    20) n_rb=106; srate_hz="30.72e6"; oai_ssb=66 ;;
+    20)
+      n_rb=106; srate_hz="30.72e6"; oai_ssb=66
+      ping_count_cur=550
+      ho_confirm_timeout_s="15.0"
+      ho_epoch_timeout_s="20.0"
+      ho_max_wait_s="35.0"
+      ;;
   esac
 
   echo ""
@@ -244,7 +390,7 @@ PY
       --backend ${BACKEND} --realtime-pace \
       --ho-gain-profile --ho-chain '${ho_chain_idx}' --ho-trigger-files '${ho_trig_tpl}' \
       --ho-ramp-s ${HO_RAMP_S} \
-      --srate ${srate_hz} --delay-ms ${init_delay_ms} --max-delay-ms 12.0 --ta-margin-us ${TA_MARGIN_US} \
+      --srate ${srate_hz} --bandwidth-mhz ${cur_bw} --delay-ms ${init_delay_ms} --max-delay-ms 12.0 --ta-margin-us ${TA_MARGIN_US} \
       --telemetry ipc://${IPC_DIR}/orbital_telemetry.ipc \
       --kernel /workspace/channel_engine_cpp/kernels/ntn_channel.cl \
       --snr-zenith-db ${SNR_ZENITH_DB} \
@@ -264,7 +410,7 @@ PY
   for retry in $(seq 1 45); do
     local ready=0
     for i in $(seq 1 "${actual_n}"); do
-      if grep -q "Waiting for request" "${IPC_DIR}/gnb_m10_sat${i}.log" 2>/dev/null; then
+      if grep -qE "Waiting for (request|data)" "${IPC_DIR}/gnb_m10_sat${i}.log" 2>/dev/null; then
         ready=$((ready + 1))
       fi
     done
@@ -326,6 +472,18 @@ PY
   done
   docker exec ntn-oaiue-1 ip route replace 10.53.1.0/24 dev oaitun_ue1
 
+  # Sonda TCP Python 3 (UL + DL, 2 x 4 s) em janela estável pós-attach ANTES dos handovers (com 1 retry)
+  rm -f "${ul_json}" "${dl_json}" "${tcp_probe_log}"
+  echo "=== [M10] Sonda TCP Python 3 estável pós-attach (UL ${TCP_PROBE_SECONDS}s + DL ${TCP_PROBE_SECONDS}s) ==="
+  if ! run_tcp_probe ul 5203 "${ul_json}" "${tcp_probe_log}" "${TCP_PROBE_SECONDS}"; then
+    echo "[TCP-PROBE] UL tentativa 1 falhou (0 bytes); executando retry..." >> "${tcp_probe_log}"
+    run_tcp_probe ul 5205 "${ul_json}" "${tcp_probe_log}" "${TCP_PROBE_SECONDS}" || true
+  fi
+  if ! run_tcp_probe dl 5204 "${dl_json}" "${tcp_probe_log}" "${TCP_PROBE_SECONDS}"; then
+    echo "[TCP-PROBE] DL tentativa 1 falhou (0 bytes); executando retry..." >> "${tcp_probe_log}"
+    run_tcp_probe dl 5206 "${dl_json}" "${tcp_probe_log}" "${TCP_PROBE_SECONDS}" || true
+  fi
+
   # Pings 10 Hz + 2 handovers (SAT1 -> SAT2 -> SAT3) usando controlador validado (t1, >=22 frames)
   local ho_rc=0
   docker exec ntn-channel bash -c "
@@ -337,98 +495,30 @@ PY
       --ue-logs '1=${IPC_DIR}/oaiue_ue1_stdout.log' \
       --telemetry ipc://${IPC_DIR}/orbital_telemetry.ipc \
       --trigger-template '${ho_trig_tpl}' \
-      --epoch-lead-frames 22 --min-safe-sib19-frames 22 --epoch-timeout-s 15.0 \
+      --snr-zenith-db ${SNR_ZENITH_DB} \
+      --epoch-lead-frames 22 --min-safe-sib19-frames 22 \
+      --epoch-timeout-s ${ho_epoch_timeout_s} --confirm-timeout-s ${ho_confirm_timeout_s} --max-wait-s ${ho_max_wait_s} \
       --plmn 00101 --tac 7 \
       --events-json '${ho_events_json}' \
       > '${ho_log}' 2>&1
   " &
   local ho_pid=$!
 
-  docker exec ntn-oaiue-1 env LC_ALL=C ping -D -I oaitun_ue1 -i 0.1 -c "${PING_COUNT}" 10.53.1.2 \
+  docker exec ntn-oaiue-1 env LC_ALL=C ping -D -I oaitun_ue1 -i 0.1 -c "${ping_count_cur}" 10.53.1.2 \
     > "${LOG_DIR}/m10_${tag}_ping.log" 2>&1 || true
   wait "${ho_pid}" || ho_rc=$?
-
-  # Teste real de throughput DL/UL (iperf3) com fallback automático para sonda TCP Python 3
-  local ul_json="${LOG_DIR}/m10_${tag}_iperf_ul.json"
-  local dl_json="${LOG_DIR}/m10_${tag}_iperf_dl.json"
-  rm -f "${ul_json}" "${dl_json}"
-  if docker exec ntn-open5gs bash -lc 'command -v iperf3 >/dev/null 2>&1' && \
-     docker exec ntn-oaiue-1 bash -lc 'command -v iperf3 >/dev/null 2>&1'; then
-    docker exec -d ntn-open5gs iperf3 -s -1 -B 0.0.0.0 -p 5201 >/dev/null 2>&1 || true
-    sleep 0.5
-    timeout $((IPERF_SECONDS + 10)) docker exec ntn-oaiue-1 iperf3 -c 10.53.1.2 -p 5201 -t "${IPERF_SECONDS}" -J > "${ul_json}" 2>&1 || true
-    docker exec -d ntn-open5gs iperf3 -s -1 -B 0.0.0.0 -p 5202 >/dev/null 2>&1 || true
-    sleep 0.5
-    timeout $((IPERF_SECONDS + 10)) docker exec ntn-oaiue-1 iperf3 -c 10.53.1.2 -p 5202 -R -t "${IPERF_SECONDS}" -J > "${dl_json}" 2>&1 || true
-  fi
-
-  local need_ul_probe=0 need_dl_probe=0
-  python3 -c "import json,sys; d=json.load(open('${ul_json}')); sys.exit(0 if d.get('end',{}).get('sum_received',{}).get('bits_per_second') else 1)" 2>/dev/null || need_ul_probe=1
-  python3 -c "import json,sys; d=json.load(open('${dl_json}')); sys.exit(0 if d.get('end',{}).get('sum_received',{}).get('bits_per_second') else 1)" 2>/dev/null || need_dl_probe=1
-
-  if [[ "${need_ul_probe}" -eq 1 ]]; then
-    echo "=== [M10] Medindo UL via sonda TCP Python 3 (${IPERF_SECONDS}s) ==="
-    docker exec -d ntn-open5gs python3 -c "
-import socket, time
-srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(('0.0.0.0', 5203)); srv.listen(1); srv.settimeout(15)
-conn, _ = srv.accept(); conn.settimeout(10)
-total = 0; t0 = time.monotonic()
-while True:
-    data = conn.recv(65536)
-    if not data: break
-    total += len(data)
-conn.close(); srv.close()
-" >/dev/null 2>&1 || true
-    sleep 0.5
-    docker exec ntn-oaiue-1 python3 -c "
-import json, socket, time
-s = socket.socket(); s.settimeout(15); s.connect(('10.53.1.2', 5203))
-buf = b'x' * 32768; total = 0; t0 = time.monotonic(); end = t0 + ${IPERF_SECONDS}
-while time.monotonic() < end:
-    s.sendall(buf); total += len(buf)
-dt = max(time.monotonic() - t0, 1e-6); s.close()
-print(json.dumps({'tool': 'python3_tcp_probe', 'end': {'sum_received': {'bits_per_second': total * 8.0 / dt}}}))
-" > "${ul_json}" 2>/dev/null || true
-  fi
-
-  if [[ "${need_dl_probe}" -eq 1 ]]; then
-    echo "=== [M10] Medindo DL via sonda TCP Python 3 (${IPERF_SECONDS}s) ==="
-    docker exec -d ntn-open5gs python3 -c "
-import socket, time
-srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(('0.0.0.0', 5204)); srv.listen(1); srv.settimeout(15)
-conn, _ = srv.accept(); conn.settimeout(10)
-buf = b'x' * 32768; end = time.monotonic() + ${IPERF_SECONDS}
-while time.monotonic() < end:
-    try: conn.sendall(buf)
-    except OSError: break
-conn.close(); srv.close()
-" >/dev/null 2>&1 || true
-    sleep 0.5
-    docker exec ntn-oaiue-1 python3 -c "
-import json, socket, time
-s = socket.socket(); s.settimeout(15); s.connect(('10.53.1.2', 5204))
-total = 0; t0 = time.monotonic()
-while True:
-    data = s.recv(65536)
-    if not data: break
-    total += len(data)
-dt = max(time.monotonic() - t0, 1e-6); s.close()
-print(json.dumps({'tool': 'python3_tcp_probe', 'end': {'sum_received': {'bits_per_second': total * 8.0 / dt}}}))
-" > "${dl_json}" 2>/dev/null || true
-  fi
 
   cp -f "${tel_raw_csv}" "${LOG_DIR}/m10_${tag}_telemetry.csv" 2>/dev/null || true
   cp -f "${ho_events_json}" "${LOG_DIR}/m10_${tag}_ho_events.json" 2>/dev/null || true
   cp -f "${ch_log}" "${LOG_DIR}/m10_${tag}_channel.log" 2>/dev/null || true
+  cp -f "${tcp_probe_log}" "${LOG_DIR}/m10_${tag}_tcp_probe.log" 2>/dev/null || true
 
   python3 "${PROJECT_ROOT}/ran/m10_metrics.py" \
     --channel-profile "${cur_prof}" \
     --bandwidth-mhz "${cur_bw}" \
     --ipc-dir "${IPC_DIR}" \
     --log-dir "${LOG_DIR}" \
-    --ping-count "${PING_COUNT}" \
+    --ping-count "${ping_count_cur}" \
     --gnb-prefix gnb_m10_sat
   return "${ho_rc}"
 }

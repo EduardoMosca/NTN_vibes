@@ -76,6 +76,7 @@ struct Config {
     double ta_margin_us = 0.0;         // Margem one-way opcional em us (ex.: 1.5 p/ evitar ta < 0 no OCUDU PRACH)
     double fspl_ref_db = 154.8;
     float noise_dbfs = -200.0f;        // <= -150 desabilita AWGN legado
+    bool bandwidth_mhz_explicit = false;
     ntn::NtnLinkBudgetConfig link_budget;
     std::string dl_in = "ipc:///tmp/ntn5g/sat1_dl_in.ipc";
     std::string dl_in2 = "ipc:///tmp/ntn5g/sat2_dl_in.ipc";
@@ -150,6 +151,13 @@ std::vector<std::string> split_csv(const std::string& s) {
     return out;
 }
 
+double dl_occ_factor_for_bw(double bw_mhz) {
+    // Ocupação real da grade OFDM (N_sc / N_fft) para wideband; mantém 0.50 em 5 MHz (M5–M9).
+    if (bw_mhz >= 19.0) return 1272.0 / 2048.0; // 106 PRB / 2048 FFT (20 MHz)
+    if (bw_mhz >= 9.0)  return 624.0 / 1024.0;  // 52 PRB / 1024 FFT (10 MHz)
+    return 0.50;
+}
+
 float db_to_linear_amp(double db) {
     return static_cast<float>(std::pow(10.0, db / 20.0));
 }
@@ -217,7 +225,7 @@ void run_direction(void* zmq_ctx,
     ntn::LinkBudgetEval last_eval = ntn::evaluate_ntn_link_budget(90.0, cfg.link_budget.altitude_m, cfg.link_budget);
     double last_doppler_hz = 0.0;
     const bool tdl_on = (cfg.link_budget.tdl_profile != ntn::TdlProfile::None);
-    const double occ_factor = is_dl ? 0.50 : 0.35;
+    const double occ_factor = is_dl ? dl_occ_factor_for_bw(cfg.link_budget.bandwidth_mhz) : 0.35;
     const double ta_margin_samples = cfg.ta_margin_us * 1e-6 * cfg.srate_hz;
     const double max_d_double = static_cast<double>(max_delay_samples);
     bool has_prev_tel = false;
@@ -374,6 +382,7 @@ void print_usage(const char* prog) {
               << "  --ho-trigger-file <p>   Hold stage 0 until file <p> exists, then ramp\n"
               << "  --ho-trigger-file2 <p>  Hold stage 1 (3-sat) until file <p> exists, then ramp HO #2\n"
               << "  --srate <Hz>            Sample rate in Hz (default: 7.68e6)\n"
+              << "  --bandwidth-mhz <MHz>   Channel bandwidth in MHz for TR 38.821 EIRP density (default: auto)\n"
               << "  --delay-ms <ms>         Initial/fixed one-way delay in ms\n"
               << "  --max-delay-ms <ms>     Ring buffer max delay in ms (default: 12.0)\n"
               << "  --ta-margin-us <us>     Optional one-way delay margin in us (default: 0.0)\n"
@@ -420,6 +429,7 @@ Config parse_args(int argc, char** argv) {
         else if (arg == "--rf-sats") cfg.rf_sats_csv = next();
         else if (arg == "--ipc-dir") cfg.ipc_dir = next();
         else if (arg == "--srate") cfg.srate_hz = std::stod(next());
+        else if (arg == "--bandwidth-mhz") { cfg.link_budget.bandwidth_mhz = std::stod(next()); cfg.bandwidth_mhz_explicit = true; }
         else if (arg == "--delay-ms") cfg.delay_ms = std::stod(next());
         else if (arg == "--max-delay-ms") cfg.max_delay_ms = std::stod(next());
         else if (arg == "--ta-margin-us") cfg.ta_margin_us = std::stod(next());
@@ -604,6 +614,9 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_signal);
 
     Config cfg = parse_args(argc, argv);
+    if (!cfg.bandwidth_mhz_explicit && cfg.srate_hz > 10.0e6) {
+        cfg.link_budget.bandwidth_mhz = (cfg.srate_hz > 20.0e6) ? 20.0 : 10.0;
+    }
     if (cfg.mode == "constellation") {
         cfg.mode = "multi-leo";
         if (cfg.num_sats < 3) cfg.num_sats = 3;
@@ -1241,7 +1254,9 @@ int main(int argc, char** argv) {
                                             w_sq_sum += weights[ui][si] * weights[ui][si];
                                         }
                                     }
-                                    const float sigma_rx = rms_dl[ui].zenith_noise_std(cfg.link_budget.snr_zenith_db, 0.50);
+                                    const float sigma_rx = rms_dl[ui].zenith_noise_std(
+                                        cfg.link_budget.snr_zenith_db,
+                                        dl_occ_factor_for_bw(cfg.link_budget.bandwidth_mhz));
                                     const float w_norm = std::max(std::sqrt(w_sq_sum), 0.15f);
                                     sigma_per_sat = (0.85f * sigma_rx) / w_norm;
                                 }

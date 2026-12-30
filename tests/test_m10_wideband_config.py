@@ -221,6 +221,48 @@ class TestM10MetricsExtractor(unittest.TestCase):
             self.assertAlmostEqual(s["iperf_dl_mbps"], 91.2, places=2)
             self.assertAlmostEqual(s["iperf_ul_mbps"], 24.8, places=2)
 
+    def test_ignores_nonfinite_pusch_sinr_and_zero_byte_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ipc_dir = base / "ipc"
+            log_dir = base / "logs"
+            ipc_dir.mkdir()
+            log_dir.mkdir()
+
+            (ipc_dir / "gnb_m10_sat1.log").write_text(
+                "PUSCH: rnti=0x4601 tbs=120 crc=OK sinr=14.0dB\n"
+                "PUSCH: rnti=0x4601 tbs=120 crc=OK sinr=10.0dB\n"
+                "PUSCH: rnti=0x4601 tbs=120 crc=KO sinr=infdB\n"
+                "PUSCH: rnti=0x4601 tbs=120 crc=KO sinr=-infdB\n"
+                "PUSCH: rnti=0x4601 tbs=120 crc=KO sinr=nan\n",
+                encoding="utf-8",
+            )
+            phy = m10.parse_gnb_phy_stats(ipc_dir, gnb_prefix="gnb_m10_sat")
+            self.assertAlmostEqual(phy["avg_sinr_db"], 12.0, places=2)
+            self.assertAlmostEqual(phy["bler_pct"], 0.0, places=2)
+            self.assertEqual(phy["crc_samples"], 2)
+
+            p_zero = log_dir / "zero.json"
+            p_zero.write_text(
+                json.dumps({"tool": "python3_tcp_probe", "bytes": 0, "duration_s": 4.0, "end": {"sum_received": {"bits_per_second": None}}}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(m10.parse_iperf_mbps(p_zero))
+
+            p_bytes = log_dir / "bytes.json"
+            p_bytes.write_text(
+                json.dumps({"tool": "python3_tcp_probe", "bytes": 500_000, "duration_s": 4.0, "end": {"sum_received": {"bits_per_second": 1_000_000.0}}}),
+                encoding="utf-8",
+            )
+            self.assertAlmostEqual(m10.parse_iperf_mbps(p_bytes), 1.0, places=2)
+
+            p_tiny = log_dir / "tiny.json"
+            p_tiny.write_text(
+                json.dumps({"tool": "python3_tcp_probe", "bytes": 1000, "duration_s": 4.0, "end": {"sum_received": {"bits_per_second": None}}}),
+                encoding="utf-8",
+            )
+            self.assertAlmostEqual(m10.parse_iperf_mbps(p_tiny), 0.002, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

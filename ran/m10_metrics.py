@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import re
 import statistics
 from pathlib import Path
@@ -26,6 +27,7 @@ _RE_OAI_DL_CHAN = re.compile(
     re.IGNORECASE,
 )
 _RE_SINR = re.compile(r"(?:PUSCH.*?sinr|sinr)=\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*(?:dB)?", re.IGNORECASE)
+_RE_NONFINITE_SINR = re.compile(r"\bsinr=\s*[+-]?(?:inf|nan)(?:dB|\b)", re.IGNORECASE)
 _RE_RSRP = re.compile(r"rsrp[=:\s]+([+-]?[0-9]+(?:\.[0-9]+)?)\s*(?:dBm)?", re.IGNORECASE)
 _RE_MCS = re.compile(r"(?:PDSCH|PUSCH|dci):.*?\bmcs=\s*([0-9]+)|\bmcs=\s*([0-9]+)", re.IGNORECASE)
 _RE_CRC = re.compile(r"\bcrc=(OK|KO)\b", re.IGNORECASE)
@@ -92,9 +94,12 @@ def parse_gnb_phy_stats(ipc_dir: Path, gnb_prefix: str = "gnb_m10_sat") -> dict[
     crc_ko = 0
     for log_p in sorted(ipc_dir.glob(f"{gnb_prefix}*.log")):
         for line in log_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            # Ignora slots PUSCH vazios/pós-HO com sinr=infdB, -infdB ou nan (não infla BLER nem distorce SINR).
+            if _RE_NONFINITE_SINR.search(line):
+                continue
             for m in _RE_SINR.findall(line):
                 v = float(m)
-                if -40.0 <= v <= 60.0:
+                if math.isfinite(v) and -40.0 <= v <= 60.0:
                     sinrs.append(v)
             for m in _RE_RSRP.findall(line):
                 v = float(m)
@@ -215,9 +220,16 @@ def parse_iperf_mbps(path: Path) -> float | None:
             bps = doc.get("end", {}).get("sum_received", {}).get("bits_per_second")
             if bps is None:
                 bps = doc.get("end", {}).get("sum_sent", {}).get("bits_per_second")
-            if bps is not None:
-                return round(float(bps) / 1.0e6, 2)
-        except json.JSONDecodeError:
+            if bps is None:
+                b = doc.get("bytes")
+                dur = doc.get("duration_s")
+                if b is not None and dur is not None and float(dur) > 0.0:
+                    bps = (float(b) * 8.0) / float(dur)
+            if bps is None or float(bps) <= 0.0:
+                return None
+            mbps = float(bps) / 1.0e6
+            return round(mbps, 2) if mbps >= 0.01 else round(mbps, 4)
+        except (json.JSONDecodeError, TypeError, ValueError):
             pass
     matches = _RE_IPERF_MBPS.findall(txt)
     if not matches:

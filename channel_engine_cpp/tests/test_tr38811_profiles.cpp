@@ -203,4 +203,40 @@ TEST(Tr38811ProfilesTest, CpuVsOpenClParityWideband) {
     EXPECT_GT(eff_msps, 30.72);
 }
 
+TEST(Tr38811ProfilesTest, Tr38821ConstantEirpDensityAndGainClamp) {
+    ntn::NtnLinkBudgetConfig cfg;
+    cfg.enabled = true;
+    cfg.snr_zenith_db = 18.5;
+    cfg.altitude_m = 600000.0;
+    cfg.ntn_profile = ntn::NtnProfile::Rural;
+    cfg.apply_shadow_fading = true;
+    cfg.min_snr_db = -2.0;
+
+    cfg.bandwidth_mhz = 5.0;
+    const auto e5 = ntn::evaluate_ntn_link_budget(55.0, 0.0, cfg, ntn::LosState::Los, 0.0);
+    cfg.bandwidth_mhz = 10.0;
+    const auto e10 = ntn::evaluate_ntn_link_budget(55.0, 0.0, cfg, ntn::LosState::Los, 0.0);
+    cfg.bandwidth_mhz = 20.0;
+    const auto e20 = ntn::evaluate_ntn_link_budget(55.0, 0.0, cfg, ntn::LosState::Los, 0.0);
+
+    // 3GPP TR 38.821 Table 6.1.1.1-1: EIRP total escala +10*log10(BW/5), compensando kTB.
+    EXPECT_NEAR(e5.eirp_bw_offset_db, 0.0, 1e-4);
+    EXPECT_NEAR(e10.eirp_bw_offset_db, 3.0103, 1e-3);
+    EXPECT_NEAR(e20.eirp_bw_offset_db, 6.0206, 1e-3);
+    EXPECT_NEAR(e20.noise_bw_offset_db, 6.0206, 1e-3);
+
+    // C/N por Hz invariante entre 5, 10 e 20 MHz (zero penalidade artificial de -6 dB).
+    EXPECT_NEAR(e5.snr_eff_db, e10.snr_eff_db, 1e-4);
+    EXPECT_NEAR(e5.snr_eff_db, e20.snr_eff_db, 1e-4);
+    EXPECT_NEAR(e5.gain_linear, e20.gain_linear, 1e-5f);
+    // Sem dupla contagem de perda atmosférica no modo TR 38.811.
+    EXPECT_LT(e20.loss_atm_clutter_db, 0.2);
+
+    // Em NLOS severo, gain_linear acompanha o clamp de min_snr_db (sem queda espúria de -35 dB).
+    const auto e_clamp = ntn::evaluate_ntn_link_budget(20.0, 0.0, cfg, ntn::LosState::Nlos, 15.0);
+    EXPECT_DOUBLE_EQ(e_clamp.snr_eff_db, -2.0);
+    const float expected_gain = static_cast<float>(std::pow(10.0, -(18.5 - (-2.0)) / 20.0));
+    EXPECT_NEAR(e_clamp.gain_linear, expected_gain, 1e-5f);
+}
+
 } // namespace

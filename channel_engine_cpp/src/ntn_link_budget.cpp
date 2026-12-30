@@ -203,6 +203,13 @@ LinkBudgetEval evaluate_ntn_link_budget(double elevation_deg,
     const Tr38811Params tr = evaluate_tr38811_sband(elev, cfg.ntn_profile);
 
     LinkBudgetEval eval;
+    // 3GPP TR 38.821 Table 6.1.1.1-1 (Set-1 LEO-600 S-band): densidade de EIRP constante (dBW/MHz).
+    // O ganho de EIRP total +10*log10(BW/5) compensa exatamente o aumento do ruído térmico kTB,
+    // mantendo C/N por Hz invariante entre 5, 10 e 20 MHz.
+    const double bw_ratio = std::max(cfg.bandwidth_mhz, 1.0) / 5.0;
+    eval.eirp_bw_offset_db = 10.0 * std::log10(bw_ratio);
+    eval.noise_bw_offset_db = 10.0 * std::log10(bw_ratio);
+
     eval.delta_fspl_db = 20.0 * std::log10(range_m / alt_m);
     eval.p_los = tr.p_los;
     eval.los_state = (cfg.los_mode == LosMode::Los) ? LosState::Los
@@ -211,22 +218,28 @@ LinkBudgetEval evaluate_ntn_link_budget(double elevation_deg,
     eval.shadow_fading_db = cfg.apply_shadow_fading ? shadow_fading_db : 0.0;
 
     double base_atm_db = 0.04 / s;
-    switch (cfg.ntn_profile) {
-        case NtnProfile::Clean:
-            base_atm_db = 0.04 / s;
-            break;
-        case NtnProfile::Rural:
-            base_atm_db = 0.10 + 2.30 * u;
-            break;
-        case NtnProfile::Suburban:
-            base_atm_db = 0.20 + 3.80 * u;
-            break;
-        case NtnProfile::Urban:
-            base_atm_db = 0.35 + 4.80 * u;
-            break;
-        case NtnProfile::DenseUrban:
-            base_atm_db = 0.50 + 6.00 * u;
-            break;
+    if (cfg.apply_shadow_fading && cfg.ntn_profile != NtnProfile::Clean) {
+        // TR 38.811 §6.6.4: perda atmosférica gasosa real em banda S (~2 GHz), evitando dupla
+        // contagem com as perdas de clutter normativas das Tabelas 6.6.2-1/2/3.
+        base_atm_db = 0.05 / s;
+    } else {
+        switch (cfg.ntn_profile) {
+            case NtnProfile::Clean:
+                base_atm_db = 0.04 / s;
+                break;
+            case NtnProfile::Rural:
+                base_atm_db = 0.10 + 2.30 * u;
+                break;
+            case NtnProfile::Suburban:
+                base_atm_db = 0.20 + 3.80 * u;
+                break;
+            case NtnProfile::Urban:
+                base_atm_db = 0.35 + 4.80 * u;
+                break;
+            case NtnProfile::DenseUrban:
+                base_atm_db = 0.50 + 6.00 * u;
+                break;
+        }
     }
 
     eval.clutter_loss_db = (eval.los_state == LosState::Nlos && cfg.ntn_profile != NtnProfile::Clean)
@@ -243,9 +256,12 @@ LinkBudgetEval evaluate_ntn_link_budget(double elevation_deg,
         eval.tdl_active = cfg.tdl_profile;
     }
 
-    eval.excess_loss_db = eval.delta_fspl_db + eval.loss_atm_clutter_db + eval.shadow_fading_db;
+    const double net_bw_penalty_db = eval.noise_bw_offset_db - eval.eirp_bw_offset_db; // 0.0 dB
+    eval.excess_loss_db = eval.delta_fspl_db + eval.loss_atm_clutter_db + eval.shadow_fading_db + net_bw_penalty_db;
     eval.snr_eff_db = std::max(cfg.min_snr_db, cfg.snr_zenith_db - eval.excess_loss_db);
-    eval.gain_linear = static_cast<float>(std::pow(10.0, -eval.excess_loss_db / 20.0));
+    // Mantém ganho linear consistente com o clamp de min_snr_db (sem quedas espúrias de -35 dB).
+    const double eff_loss_db = cfg.snr_zenith_db - eval.snr_eff_db;
+    eval.gain_linear = static_cast<float>(std::pow(10.0, -eff_loss_db / 20.0));
     return eval;
 }
 

@@ -73,10 +73,13 @@ struct NtnLinkBudgetConfig {
     bool apply_shadow_fading = false; // Habilitado via --channel-profile; mantém M5–M9 inalterados
     double sf_clamp_db = 15.0;
     double los_warmup_s = 18.0; // Janela inicial em LOS para attach reproduzível (--los-warmup-s)
+    double bandwidth_mhz = 5.0; // 3GPP TR 38.821 Table 6.1.1.1-1: densidade de EIRP constante (dBW/MHz)
 };
 
 struct LinkBudgetEval {
     double delta_fspl_db = 0.0;
+    double eirp_bw_offset_db = 0.0;  // +10*log10(BW/5 MHz) (TR 38.821 EIRP density constante)
+    double noise_bw_offset_db = 0.0; // +10*log10(BW/5 MHz) (ruído térmico kTB)
     double loss_atm_clutter_db = 0.0;
     double clutter_loss_db = 0.0;
     double shadow_fading_db = 0.0;
